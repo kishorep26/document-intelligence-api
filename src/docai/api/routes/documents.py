@@ -1,0 +1,301 @@
+"""Document submission, job polling and the human review queue."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import uuid
+from datetime import UTC, datetime
+from typing import Annotated, Any
+
+from fastapi import (
+    APIRouter,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    Response,
+    UploadFile,
+    status,
+)
+from pydantic import ValidationError
+from sqlalchemy import and_, or_, select
+from sqlalchemy.exc import IntegrityError
+
+from docai.api.deps import ApiKeyDep, SessionDep, SettingsDep, StorageDep
+from docai.db.models import Document, Job, JobStatus, Review, ReviewDecision
+from docai.pipeline import confidence, validators
+from docai.pipeline.preprocess import sniff_media_type
+from docai.schemas.api import JobList, JobOut, ReviewIn
+from docai.schemas.documents import SCHEMAS, DocType
+from docai.storage import ObjectNotFound
+from docai.webhooks import delivery
+from docai.webhooks.urls import UnsafeWebhookURL, check_url_syntax
+
+router = APIRouter(prefix="/v1", tags=["documents"])
+
+
+async def _read_limited(upload: UploadFile, max_bytes: int) -> bytes:
+    chunks, size = [], 0
+    while chunk := await upload.read(1024 * 1024):
+        size += len(chunk)
+        if size > max_bytes:
+            raise HTTPException(
+                status.HTTP_413_CONTENT_TOO_LARGE, f"file exceeds {max_bytes // 2**20} MB"
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _get_job(session: SessionDep, api_key_id: uuid.UUID, job_id: uuid.UUID) -> Job:
+    job = (
+        await session.execute(select(Job).where(Job.id == job_id, Job.api_key_id == api_key_id))
+    ).scalar_one_or_none()
+    if job is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "job not found")
+    return job
+
+
+@router.post(
+    "/documents",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=JobOut,
+    summary="Submit a document for extraction",
+    responses={
+        200: {"description": "Idempotent replay: the job created by an earlier identical request"},
+        409: {"description": "Idempotency-Key reused with a different request"},
+        413: {"description": "File too large"},
+        415: {"description": "Unsupported file type"},
+    },
+)
+async def submit_document(
+    response: Response,
+    api_key: ApiKeyDep,
+    session: SessionDep,
+    storage: StorageDep,
+    settings: SettingsDep,
+    file: Annotated[UploadFile, File(description="PDF or image (PNG/JPEG/WEBP/GIF/TIFF/BMP)")],
+    doc_type: Annotated[
+        DocType | None, Form(description="Skip classification and use this type")
+    ] = None,
+    webhook_url: Annotated[
+        str | None, Form(description="Receives signed job.* events for this job")
+    ] = None,
+    idempotency_key: Annotated[str | None, Header(max_length=255)] = None,
+) -> JobOut:
+    data = await _read_limited(file, settings.max_upload_mb * 2**20)
+    media_type = sniff_media_type(data)
+    if media_type is None:
+        raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "unsupported file type")
+    if webhook_url:
+        try:
+            check_url_syntax(webhook_url, settings.webhook_allow_private_hosts)
+        except UnsafeWebhookURL as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+
+    sha = hashlib.sha256(data).hexdigest()
+    request_hash = hashlib.sha256(
+        f"{sha}|{doc_type.value if doc_type else ''}|{webhook_url or ''}".encode()
+    ).hexdigest()
+
+    if idempotency_key:
+        existing = await _find_idempotent(session, api_key.id, idempotency_key)
+        if existing is not None:
+            return _replay(existing, request_hash, response)
+
+    doc_id = uuid.uuid4()
+    storage_key = f"{api_key.id}/{doc_id}/original"
+    await storage.put(storage_key, data, media_type)
+    document = Document(
+        id=doc_id,
+        api_key_id=api_key.id,
+        filename=(file.filename or "upload")[:255],
+        content_type=media_type,
+        size_bytes=len(data),
+        sha256=sha,
+        storage_key=storage_key,
+    )
+    job = Job(
+        api_key_id=api_key.id,
+        document=document,
+        doc_type_hint=doc_type.value if doc_type else None,
+        idempotency_key=idempotency_key,
+        request_hash=request_hash,
+        webhook_url=webhook_url,
+        max_attempts=settings.job_max_attempts,
+        reviews=[],
+    )
+    session.add_all([document, job])
+    try:
+        await session.commit()
+    except IntegrityError:
+        # Lost a race with a concurrent request using the same Idempotency-Key.
+        await session.rollback()
+        await storage.delete(storage_key)
+        existing = await _find_idempotent(session, api_key.id, idempotency_key or "")
+        if existing is None:
+            raise
+        return _replay(existing, request_hash, response)
+    await session.refresh(job)
+    return JobOut.from_job(job)
+
+
+async def _find_idempotent(session: SessionDep, api_key_id: uuid.UUID, key: str) -> Job | None:
+    return (
+        await session.execute(
+            select(Job).where(Job.api_key_id == api_key_id, Job.idempotency_key == key)
+        )
+    ).scalar_one_or_none()
+
+
+def _replay(job: Job, request_hash: str, response: Response) -> JobOut:
+    if job.request_hash != request_hash:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "Idempotency-Key was already used with a different request"
+        )
+    response.status_code = status.HTTP_200_OK
+    response.headers["Idempotent-Replayed"] = "true"
+    return JobOut.from_job(job)
+
+
+@router.get("/jobs/{job_id}", response_model=JobOut, summary="Get a job (poll for status)")
+async def get_job(job_id: uuid.UUID, api_key: ApiKeyDep, session: SessionDep) -> JobOut:
+    return JobOut.from_job(await _get_job(session, api_key.id, job_id))
+
+
+def _encode_cursor(job: Job) -> str:
+    return base64.urlsafe_b64encode(f"{job.created_at.isoformat()}|{job.id}".encode()).decode()
+
+
+def _decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
+    try:
+        ts, jid = base64.urlsafe_b64decode(cursor.encode()).decode().split("|")
+        return datetime.fromisoformat(ts), uuid.UUID(jid)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid cursor") from exc
+
+
+@router.get("/jobs", response_model=JobList, summary="List jobs, newest first")
+async def list_jobs(
+    api_key: ApiKeyDep,
+    session: SessionDep,
+    status_: Annotated[JobStatus | None, Query(alias="status")] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    cursor: str | None = None,
+) -> JobList:
+    q = select(Job).where(Job.api_key_id == api_key.id)
+    if status_ is not None:
+        q = q.where(Job.status == status_)
+    if cursor:
+        ts, jid = _decode_cursor(cursor)
+        q = q.where(or_(Job.created_at < ts, and_(Job.created_at == ts, Job.id < jid)))
+    jobs = list(
+        (await session.execute(q.order_by(Job.created_at.desc(), Job.id.desc()).limit(limit + 1)))
+        .scalars()
+        .all()
+    )
+    more = len(jobs) > limit
+    jobs = jobs[:limit]
+    return JobList(
+        items=[JobOut.from_job(j) for j in jobs],
+        next_cursor=_encode_cursor(jobs[-1]) if more and jobs else None,
+    )
+
+
+@router.get(
+    "/jobs/{job_id}/document",
+    summary="Download the original uploaded file",
+    response_class=Response,
+    responses={200: {"content": {"application/pdf": {}, "image/*": {}}}},
+)
+async def get_job_document(
+    job_id: uuid.UUID, api_key: ApiKeyDep, session: SessionDep, storage: StorageDep
+) -> Response:
+    job = await _get_job(session, api_key.id, job_id)
+    try:
+        data = await storage.get(job.document.storage_key)
+    except ObjectNotFound as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "document content missing") from exc
+    return Response(
+        data,
+        media_type=job.document.content_type,
+        headers={"Cache-Control": "private, max-age=300", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+# ------------------------------------------------------------------ review queue
+
+review_router = APIRouter(prefix="/v1/review", tags=["review"])
+
+
+@review_router.get("", response_model=JobList, summary="Jobs waiting for human review")
+async def review_queue(
+    api_key: ApiKeyDep, session: SessionDep, limit: Annotated[int, Query(ge=1, le=100)] = 50
+) -> JobList:
+    jobs = (
+        await session.execute(
+            select(Job)
+            .where(Job.api_key_id == api_key.id, Job.status == JobStatus.needs_review)
+            .order_by(Job.confidence.asc().nulls_first(), Job.created_at)
+            .limit(limit)
+        )
+    ).scalars()
+    return JobList(items=[JobOut.from_job(j) for j in jobs], next_cursor=None)
+
+
+@review_router.post("/{job_id}", response_model=JobOut, summary="Approve, correct or reject")
+async def submit_review(
+    job_id: uuid.UUID,
+    body: ReviewIn,
+    api_key: ApiKeyDep,
+    session: SessionDep,
+    settings: SettingsDep,
+) -> JobOut:
+    job = await _get_job(session, api_key.id, job_id)
+    if job.status != JobStatus.needs_review:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"job is {job.status.value}, not in review")
+    result: dict[str, Any] = dict(job.result or {})
+    original = result.get("data")
+    now = datetime.now(UTC)
+
+    if body.decision == ReviewDecision.correct:
+        if body.corrected_data is None:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "corrected_data is required")
+        doc_type = DocType(body.doc_type or job.doc_type or DocType.generic_form)
+        try:
+            data = SCHEMAS[doc_type].model_validate(body.corrected_data).model_dump(mode="json")
+        except ValidationError as exc:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT, exc.errors(include_url=False)
+            ) from exc
+        issues = validators.validate(doc_type, data)
+        report = confidence.score(doc_type, data, 1.0, [], issues, settings.review_threshold)
+        result.update(doc_type=doc_type.value, data=data, uncertain_fields=[])
+        result["confidence"] = {**report.model_dump(), "needs_review": False}
+        job.doc_type = doc_type.value
+        job.validation = [i.model_dump() for i in issues]
+        job.confidence = 1.0  # human-verified
+        job.status = JobStatus.completed
+    elif body.decision == ReviewDecision.approve:
+        job.status = JobStatus.completed
+    else:
+        job.status = JobStatus.failed
+        job.error = "rejected by reviewer" + (f": {body.comment}" if body.comment else "")
+
+    result["reviewed"] = {"decision": body.decision.value, "reviewer": body.reviewer}
+    job.result = result
+    job.completed_at = now
+    review = Review(
+        job_id=job.id,
+        decision=body.decision,
+        reviewer=body.reviewer,
+        original_data=original,
+        corrected_data=result.get("data") if body.decision == ReviewDecision.correct else None,
+        comment=body.comment,
+    )
+    session.add(review)
+    delivery.enqueue(session, job, "job.reviewed")
+    await session.commit()
+    await session.refresh(job, attribute_names=["reviews"])
+    return JobOut.from_job(job)
