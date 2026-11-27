@@ -1,0 +1,17 @@
+.git
+.venv
+venv
+web
+legacy
+test images
+credentials.json
+*.json.key
+.env
+.env.*
+**/__pycache__
+.pytest_cache
+.mypy_cache
+.ruff_cache
+data
+evals/results
+Vercel Document API.json
