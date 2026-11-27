@@ -57,7 +57,8 @@ def _label(text: str, *labels: str) -> str | None:
 
 def _amount(text: str, *labels: str) -> float | None:
     for label in labels:
-        m = re.search(rf"^\s*{label}\b[^\n\d-]*({_NUM})", text, re.IGNORECASE | re.MULTILINE)
+        pattern = rf"^\s*{label}\b[^\n:]*:\s*[$]?\s*({_NUM})"
+        m = re.search(pattern, text, re.IGNORECASE | re.MULTILINE)
         if m:
             return _money(m.group(1))
     return None
@@ -86,6 +87,16 @@ def _line_items(text: str) -> list[dict[str, Any]]:
         }
         for m in _LINE.finditer(text)
     ]
+
+
+def _id_type(t: str) -> str:
+    if "aadhaar" in t:
+        return "aadhaar"
+    if "permanent account number" in t:
+        return "pan"
+    if "motor vehicles" in t or "driver" in t:
+        return "drivers_license"
+    return "national_id"
 
 
 def _empty(doc_type: DocType) -> dict[str, Any]:
@@ -150,7 +161,7 @@ def _extract(doc_type: DocType, t: str) -> dict[str, Any]:
     if doc_type == DocType.id_card:
         number = _label(t, "id (?:no|number)", "number")
         return {
-            "id_type": "pan" if "permanent account number" in t.lower() else "national_id",
+            "id_type": _id_type(t.lower()),
             "id_number": re.sub(r"\s", "", number) if number else None,
             "full_name": _label(t, "name"),
             "date_of_birth": _date(_label(t, "date of birth", "dob")),

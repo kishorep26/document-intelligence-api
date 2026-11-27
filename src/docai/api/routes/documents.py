@@ -297,5 +297,5 @@ async def submit_review(
     session.add(review)
     delivery.enqueue(session, job, "job.reviewed")
     await session.commit()
-    await session.refresh(job, attribute_names=["reviews"])
+    await session.refresh(job, attribute_names=["updated_at", "reviews"])
     return JobOut.from_job(job)

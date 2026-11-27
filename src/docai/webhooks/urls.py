@@ -24,10 +24,11 @@ def check_url_syntax(url: str, allow_private: bool) -> None:
         if host == "localhost" or host.endswith(".localhost") or host.endswith(".internal"):
             raise UnsafeWebhookURL("webhook_url host is not publicly routable")
         try:
-            if not ipaddress.ip_address(host).is_global:
-                raise UnsafeWebhookURL("webhook_url host is not publicly routable")
+            literal = ipaddress.ip_address(host)
         except ValueError:
-            pass  # a hostname; resolved and re-checked at delivery time
+            return  # a hostname; resolved and re-checked at delivery time
+        if not literal.is_global:
+            raise UnsafeWebhookURL("webhook_url host is not publicly routable")
 
 
 async def check_resolved(url: str, allow_private: bool) -> None:

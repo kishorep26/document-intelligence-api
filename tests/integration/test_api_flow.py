@@ -1,0 +1,278 @@
+from __future__ import annotations
+
+import io
+from typing import Any
+
+import httpx
+import pytest
+from PIL import Image
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from docai.cli import ensure_key
+from docai.db.models import ApiKey, DeliveryStatus, Job, JobStatus, WebhookDelivery
+from docai.webhooks import delivery
+from docai.webhooks.signing import verify
+from docai.worker.runner import Worker
+from tests.integration.conftest import submit
+
+
+async def test_health_and_ready(app_client: httpx.AsyncClient) -> None:
+    assert (await app_client.get("/healthz")).json() == {"status": "ok"}
+    r = await app_client.get("/readyz")
+    assert r.status_code == 200
+    assert r.json()["checks"] == {"database": True, "storage": True}
+
+
+async def test_openapi_lists_core_routes(app_client: httpx.AsyncClient) -> None:
+    paths = (await app_client.get("/openapi.json")).json()["paths"]
+    for p in ("/v1/documents", "/v1/jobs/{job_id}", "/v1/review", "/v1/preprocess/compress"):
+        assert p in paths
+
+
+async def test_auth_required(app_client: httpx.AsyncClient, api_key: ApiKey) -> None:
+    r = await app_client.get("/v1/jobs", headers={"Authorization": "Bearer nope"})
+    assert r.status_code == 401
+    r = await app_client.get("/v1/jobs", headers={"X-API-Key": "dai_testkey1_" + "x" * 32})
+    assert r.status_code == 200
+    assert "X-RateLimit-Remaining" in r.headers
+
+
+async def test_submit_process_poll_download(
+    app_client: httpx.AsyncClient, api_key: ApiKey, worker: Worker, dataset: dict[str, Any]
+) -> None:
+    sample = dataset["invoice_01"]
+    r = await submit(app_client, sample.render(), sample.filename)
+    assert r.status_code == 202, r.text
+    job = r.json()
+    assert job["status"] == "queued"
+    assert job["document"]["content_type"] == "application/pdf"
+
+    assert await worker.run_once()
+    assert not await worker.run_once()  # queue drained
+
+    done = (await app_client.get(f"/v1/jobs/{job['id']}")).json()
+    assert done["status"] == "completed"
+    assert done["doc_type"] == "invoice"
+    assert done["result"]["data"]["invoice_number"] == sample.truth["invoice_number"]
+    assert done["validation"] == []
+    assert done["confidence"] >= 0.8
+    assert done["usage"]["provider"] == "fake"
+    assert done["document"]["page_count"] == 1
+
+    original = await app_client.get(f"/v1/jobs/{job['id']}/document")
+    assert original.content == sample.render()
+    assert original.headers["content-type"] == "application/pdf"
+
+    listing = (await app_client.get("/v1/jobs", params={"status": "completed"})).json()
+    assert [j["id"] for j in listing["items"]] == [job["id"]]
+
+
+async def test_jobs_are_scoped_to_their_api_key(
+    app_client: httpx.AsyncClient,
+    api_key: ApiKey,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    dataset: dict[str, Any],
+) -> None:
+    job = (await submit(app_client, dataset["receipt_01"].render(), "r.pdf")).json()
+    other = "dai_otherkey_" + "y" * 32
+    async with sessionmaker() as session:
+        await ensure_key(session, other, "other")
+    r = await app_client.get(f"/v1/jobs/{job['id']}", headers={"Authorization": f"Bearer {other}"})
+    assert r.status_code == 404
+
+
+async def test_pagination(app_client: httpx.AsyncClient, api_key: ApiKey) -> None:
+    pdf = b"%PDF-1.4\n%%EOF"
+    ids = [(await submit(app_client, pdf + bytes([i]), f"{i}.pdf")).json()["id"] for i in range(5)]
+    page1 = (await app_client.get("/v1/jobs", params={"limit": 2})).json()
+    page2 = (
+        await app_client.get("/v1/jobs", params={"limit": 2, "cursor": page1["next_cursor"]})
+    ).json()
+    page3 = (
+        await app_client.get("/v1/jobs", params={"limit": 2, "cursor": page2["next_cursor"]})
+    ).json()
+    got = [j["id"] for p in (page1, page2, page3) for j in p["items"]]
+    assert got == list(reversed(ids))
+    assert page3["next_cursor"] is None
+
+
+async def test_idempotency(
+    app_client: httpx.AsyncClient, api_key: ApiKey, dataset: dict[str, Any]
+) -> None:
+    data = dataset["receipt_01"].render()
+    first = await submit(app_client, data, "r.pdf", idempotency_key="abc-123")
+    again = await submit(app_client, data, "r.pdf", idempotency_key="abc-123")
+    assert first.status_code == 202
+    assert again.status_code == 200
+    assert again.headers["Idempotent-Replayed"] == "true"
+    assert again.json()["id"] == first.json()["id"]
+    conflict = await submit(app_client, b"%PDF-1.4 other", "x.pdf", idempotency_key="abc-123")
+    assert conflict.status_code == 409
+
+
+async def test_input_validation(
+    app_client: httpx.AsyncClient, api_key: ApiKey, settings: Any
+) -> None:
+    r = await submit(app_client, b"hello world", "a.txt")
+    assert r.status_code == 415
+    r = await submit(app_client, b"%PDF-1.4", "a.pdf", doc_type="passport")
+    assert r.status_code == 422
+    r = await submit(app_client, b"%PDF-1.4", "a.pdf", webhook_url="ftp://x")
+    assert r.status_code == 422
+    big = b"%PDF-1.4" + b"0" * (settings.max_upload_mb * 2**20 + 1)
+    r = await submit(app_client, big, "big.pdf")
+    assert r.status_code == 413
+
+
+async def test_rate_limit(
+    app_client: httpx.AsyncClient, sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    key = "dai_ratelim1_" + "z" * 32
+    async with sessionmaker() as session:
+        row = await ensure_key(session, key, "limited")
+        row.rate_limit_per_minute = 2
+        await session.commit()
+    h = {"Authorization": f"Bearer {key}"}
+    codes = [(await app_client.get("/v1/jobs", headers=h)).status_code for _ in range(3)]
+    assert codes == [200, 200, 429]
+    r = await app_client.get("/v1/jobs", headers=h)
+    assert int(r.headers["Retry-After"]) >= 1
+
+
+async def test_review_queue_correct_flow(
+    app_client: httpx.AsyncClient, api_key: ApiKey, worker: Worker, dataset: dict[str, Any]
+) -> None:
+    sample = dataset["invoice_05"]  # printed total doesn't add up
+    job = (await submit(app_client, sample.render(), sample.filename)).json()
+    await worker.run_once()
+    queued = (await app_client.get("/v1/review")).json()["items"]
+    assert [j["id"] for j in queued] == [job["id"]]
+    assert queued[0]["status"] == "needs_review"
+    assert "totals_add_up" in {i["rule"] for i in queued[0]["validation"]}
+
+    fixed = {**queued[0]["result"]["data"], "total": round(sample.truth["total"] - 100, 2)}
+    bad = await app_client.post(
+        f"/v1/review/{job['id']}",
+        json={"decision": "correct", "reviewer": "qa@example.com", "corrected_data": {"x": 1}},
+    )
+    assert bad.status_code == 422
+    r = await app_client.post(
+        f"/v1/review/{job['id']}",
+        json={"decision": "correct", "reviewer": "qa@example.com", "corrected_data": fixed},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["status"] == "completed"
+    assert body["validation"] == []
+    assert body["result"]["data"]["total"] == fixed["total"]
+    assert body["reviews"][0]["decision"] == "correct"
+    assert (await app_client.get("/v1/review")).json()["items"] == []
+    again = await app_client.post(
+        f"/v1/review/{job['id']}", json={"decision": "approve", "reviewer": "qa"}
+    )
+    assert again.status_code == 409
+
+
+@pytest.mark.parametrize(("decision", "final"), [("approve", "completed"), ("reject", "failed")])
+async def test_review_approve_or_reject(
+    app_client: httpx.AsyncClient,
+    api_key: ApiKey,
+    worker: Worker,
+    dataset: dict[str, Any],
+    decision: str,
+    final: str,
+) -> None:
+    job = (await submit(app_client, dataset["receipt_02"].render(), "r.png")).json()
+    await worker.run_once()
+    r = await app_client.post(
+        f"/v1/review/{job['id']}", json={"decision": decision, "reviewer": "qa", "comment": "ok"}
+    )
+    assert r.json()["status"] == final
+
+
+async def test_signed_webhook_delivery_and_retry(
+    app_client: httpx.AsyncClient,
+    api_key: ApiKey,
+    worker: Worker,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    dataset: dict[str, Any],
+) -> None:
+    hook = "http://hooks.local/docai"
+    job = (
+        await submit(app_client, dataset["invoice_01"].render(), "i.pdf", webhook_url=hook)
+    ).json()
+    await worker.run_once()
+
+    received: list[httpx.Request] = []
+    responses = iter([httpx.Response(500), httpx.Response(204)])
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        received.append(req)
+        return next(responses)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        async with sessionmaker() as s:
+            await delivery.deliver_due(s, client, max_attempts=5, allow_private=True)
+        async with sessionmaker() as s:
+            row = (await s.execute(select(WebhookDelivery))).scalar_one()
+            assert row.status == DeliveryStatus.pending and row.attempts == 1
+            row.next_attempt_at = row.created_at  # make it due now
+            await s.commit()
+        async with sessionmaker() as s:
+            await delivery.deliver_due(s, client, max_attempts=5, allow_private=True)
+
+    async with sessionmaker() as s:
+        row = (await s.execute(select(WebhookDelivery))).scalar_one()
+        assert row.status == DeliveryStatus.delivered and row.attempts == 2
+    req = received[-1]
+    assert req.headers["DocAI-Event"] == "job.completed"
+    assert verify(api_key.webhook_secret, req.content, req.headers["DocAI-Signature"])
+    assert f'"job_id":"{job["id"]}"' in req.content.decode()
+
+
+async def test_preprocess_endpoints(app_client: httpx.AsyncClient, api_key: ApiKey) -> None:
+    buf = io.BytesIO()
+    Image.effect_noise((900, 600), 60).convert("RGB").save(buf, format="PNG")
+    img = buf.getvalue()
+    r = await app_client.post(
+        "/v1/preprocess/resize",
+        files={"file": ("a.png", img)},
+        data={"width": "300", "mode": "fit", "format": "png"},
+    )
+    assert r.status_code == 200 and r.headers["content-type"] == "image/png"
+    assert Image.open(io.BytesIO(r.content)).size == (300, 200)
+    r = await app_client.post(
+        "/v1/preprocess/compress", files={"file": ("a.png", img)}, data={"target_kb": "40"}
+    )
+    assert r.status_code == 200
+    assert len(r.content) <= 40 * 1024 and r.headers["X-Target-Met"] == "true"
+    r = await app_client.post("/v1/preprocess/normalize", files={"file": ("a.png", img)})
+    assert r.status_code == 200
+    r = await app_client.post(
+        "/v1/preprocess/resize", files={"file": ("a.pdf", b"%PDF-1.4")}, data={"width": "10"}
+    )
+    assert r.status_code == 415
+
+
+async def test_schema_endpoints(app_client: httpx.AsyncClient) -> None:
+    types = (await app_client.get("/v1/schemas")).json()["doc_types"]
+    assert {t["doc_type"] for t in types} >= {"invoice", "receipt", "id_card"}
+    schema = (await app_client.get("/v1/schemas/invoice")).json()
+    assert "line_items" in schema["properties"]
+
+
+async def test_job_status_counts(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    app_client: httpx.AsyncClient,
+    api_key: ApiKey,
+    worker: Worker,
+    dataset: dict[str, Any],
+) -> None:
+    for sid in ("invoice_01", "invoice_05", "receipt_03"):
+        await submit(app_client, dataset[sid].render(), dataset[sid].filename)
+    while await worker.run_once():
+        pass
+    async with sessionmaker() as s:
+        statuses = sorted(j.status.value for j in (await s.execute(select(Job))).scalars())
+    assert statuses == [JobStatus.completed, JobStatus.needs_review, JobStatus.needs_review]
