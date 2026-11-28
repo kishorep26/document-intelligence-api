@@ -1,20 +1,23 @@
 """Anthropic Claude provider: vision + native PDF input + structured outputs.
 
 Design notes
-- One request per stage (classify, extract). Both requests are built to share a prefix
-  (same system prompt, same document block marked with ``cache_control``, same ``effort``,
-  because changing effort invalidates the cache) so the extract call *can* read the document
-  from the prompt cache. Whether it does depends on the API (documents below the model's
-  minimum cacheable length are never cached) and is not yet verified against the live API:
-  check ``usage.cache_read_input_tokens`` on real jobs.
-- Structured outputs (``output_config.format`` with the per-doc-type JSON Schema) constrain
-  the reply. ``stop_reason`` is checked *before* the JSON is validated, so a truncated or
-  refused response maps to ``LLMTruncated`` / ``LLMRefusal`` instead of a parse error.
+- One request per stage (classify, extract), each constrained by structured outputs
+  (``output_config.format`` with the per-doc-type JSON Schema). ``stop_reason`` is checked
+  *before* the JSON is validated, so a truncated or refused response maps to
+  ``LLMTruncated`` / ``LLMRefusal`` instead of a parse error.
+- No prompt caching: the two calls send different output schemas, which invalidates a shared
+  prefix, so a ``cache_control`` breakpoint would pay the cache-write premium twice for no
+  read. (Merging the two stages into one call is the way to cut the duplicated document
+  tokens; see the README.)
 - Claude Opus 5.5 always uses adaptive thinking; depth is controlled with ``effort``.
-- Server-side refusal fallbacks are enabled (``fallbacks="default"``); if the whole chain
-  still declines, the job fails with ``LLMRefusal`` instead of returning partial data. When a
-  fallback model answers, ``usage.model`` names it and cost is reported as unknown unless that
-  model is in ``PRICING``.
+- Server-side refusal fallbacks are enabled where the model supports them (not on Claude
+  Haiku 5.5). If a fallback model answers, ``usage.iterations`` is summed per model so the
+  cost reflects what actually ran; a model we have no price for is charged at the worst-case
+  rate and flagged.
+- The SDK does **not** retry (``max_retries=0``): a retried request is billed again, and the
+  worker already retries transient failures at the job level (``DOCAI_JOB_MAX_ATTEMPTS``).
+  Timeouts are not retried at all, because a timed-out generation may still be billed.
+- Error text from the API is logged, never copied into ``job.error`` (which API clients see).
 """
 
 from __future__ import annotations
@@ -26,11 +29,12 @@ from typing import Any, TypeVar
 
 import anthropic
 from anthropic import AsyncAnthropic, omit
-from anthropic.types.beta import BetaMessageParam, BetaOutputConfigParam
+from anthropic.types.beta import BetaMessage, BetaMessageParam, BetaOutputConfigParam
 from pydantic import BaseModel, ValidationError
 
 from docai.core.logging import get_logger
 from docai.core.telemetry import tracer
+from docai.llm import pricing
 from docai.llm.base import (
     ClassifyResult,
     Extraction,
@@ -45,12 +49,9 @@ from docai.llm.prompts import CLASSIFY_INSTRUCTION, SYSTEM, extract_instruction
 from docai.pipeline.preprocess import PreparedDocument
 from docai.schemas.documents import EXTRACTION_ENVELOPES, Classification, DocType
 
-# USD per million tokens: (input, output, cache read, 5-minute cache write).
-PRICING: dict[str, tuple[float, float, float, float]] = {
-    "claude-opus-5-5": (4.00, 20.00, 0.20, 5.00),
-    "claude-sonnet-5-5": (2.00, 10.00, 0.10, 2.50),
-}
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+# Models with no server-side refusal fallback.
+NO_SERVER_FALLBACK = frozenset({"claude-haiku-5-5"})
 
 T = TypeVar("T", bound=BaseModel)
 log = get_logger(__name__)
@@ -62,34 +63,77 @@ def _schema(model: type[BaseModel]) -> dict[str, Any]:
     return anthropic.transform_schema(model)
 
 
-def estimate_cost(model: str, usage: Any) -> float | None:
-    price = PRICING.get(model)
-    if price is None:
-        return None
-    p_in, p_out, p_read, p_write = price
-    cost = (
-        usage.input_tokens * p_in
-        + usage.output_tokens * p_out
-        + (usage.cache_read_input_tokens or 0) * p_read
-        + (usage.cache_creation_input_tokens or 0) * p_write
-    ) / 1_000_000
-    return round(float(cost), 6)
+def usage_from_response(response: BetaMessage, requested_model: str) -> Usage:
+    """Tokens and cost, per model when a server-side fallback produced extra iterations."""
+    u = response.usage
+    parts: list[tuple[str, int, int, int, int]] = []
+    for it in u.iterations or []:
+        if it.type in ("message", "fallback_message"):
+            model = getattr(it, "model", None) or requested_model
+            parts.append(
+                (
+                    str(model),
+                    it.input_tokens,
+                    it.output_tokens,
+                    it.cache_read_input_tokens,
+                    it.cache_creation_input_tokens,
+                )
+            )
+    if not parts:
+        parts = [
+            (
+                response.model,
+                u.input_tokens,
+                u.output_tokens,
+                u.cache_read_input_tokens or 0,
+                u.cache_creation_input_tokens or 0,
+            )
+        ]
+    total_cost, upper_bound = 0.0, False
+    for model, inp, out, read, write in parts:
+        price, known = pricing.anthropic_price(model, inp + read + write)
+        if not known:
+            upper_bound = True
+            log.warning("llm.unpriced_model", model=model, charged_as="worst_case")
+        total_cost += pricing.cost(price, inp, out, read, write)
+    return Usage(
+        provider="anthropic",
+        model=response.model,
+        input_tokens=sum(p[1] for p in parts),
+        output_tokens=sum(p[2] for p in parts),
+        cache_read_input_tokens=sum(p[3] for p in parts),
+        cache_creation_input_tokens=sum(p[4] for p in parts),
+        cost_usd=round(total_cost, 6),
+        cost_is_upper_bound=upper_bound,
+        request_ids=[rid] if (rid := getattr(response, "_request_id", None)) else [],
+    )
 
 
 def document_block(doc: PreparedDocument) -> dict[str, Any]:
     data = base64.standard_b64encode(doc.data).decode("ascii")
     if doc.media_type == "application/pdf":
-        block: dict[str, Any] = {
+        return {
             "type": "document",
             "source": {"type": "base64", "media_type": "application/pdf", "data": data},
         }
-    else:
-        block = {
-            "type": "image",
-            "source": {"type": "base64", "media_type": doc.media_type, "data": data},
-        }
-    block["cache_control"] = {"type": "ephemeral"}
-    return block
+    return {
+        "type": "image",
+        "source": {"type": "base64", "media_type": doc.media_type, "data": data},
+    }
+
+
+def _status_error(exc: anthropic.APIStatusError) -> LLMError:
+    """Map an HTTP error to a retryable/permanent error with a client-safe message."""
+    log.warning(
+        "llm.http_error",
+        status=exc.status_code,
+        request_id=exc.request_id,
+        error=exc.message,
+    )
+    safe = f"LLM provider returned HTTP {exc.status_code} (request id {exc.request_id})"
+    if exc.status_code >= 500 or exc.status_code in (408, 409, 429):
+        return TransientLLMError(safe)
+    return LLMError(safe)
 
 
 class AnthropicProvider:
@@ -107,8 +151,8 @@ class AnthropicProvider:
         self.model = model
         self.effort = effort
         self.max_tokens = max_tokens
-        self.server_fallbacks = server_fallbacks
-        self.client = client or AsyncAnthropic(timeout=timeout_s, max_retries=2)
+        self.server_fallbacks = server_fallbacks and model not in NO_SERVER_FALLBACK
+        self.client = client or AsyncAnthropic(timeout=timeout_s, max_retries=0)
 
     async def _call(
         self, doc: PreparedDocument, instruction: str, schema: type[T], stage: str
@@ -133,12 +177,13 @@ class AnthropicProvider:
                     betas=[FALLBACK_BETA] if self.server_fallbacks else omit,
                     fallbacks="default" if self.server_fallbacks else omit,
                 )
-            except (anthropic.RateLimitError, anthropic.APIConnectionError) as exc:
-                raise TransientLLMError(f"{type(exc).__name__}: {exc}") from exc
+            except anthropic.APITimeoutError as exc:
+                # Not retried: the generation may have run (and been billed) server-side.
+                raise LLMError("LLM request timed out") from exc
+            except anthropic.APIConnectionError as exc:
+                raise TransientLLMError("could not reach the LLM provider") from exc
             except anthropic.APIStatusError as exc:
-                if exc.status_code >= 500 or exc.status_code in (408, 409):
-                    raise TransientLLMError(f"HTTP {exc.status_code}: {exc.message}") from exc
-                raise LLMError(f"HTTP {exc.status_code}: {exc.message}") from exc
+                raise _status_error(exc) from exc
 
             latency = (time.perf_counter() - started) * 1000
             # Check why generation stopped before trusting the JSON.
@@ -159,24 +204,11 @@ class AnthropicProvider:
                     f"output did not match the {schema.__name__} schema: "
                     f"{exc.error_count()} error(s)"
                 ) from exc
-            if response.model not in PRICING:
-                log.warning("llm.unpriced_model", model=response.model)
 
-            u = response.usage
-            usage = Usage(
-                provider=self.name,
-                model=response.model,
-                input_tokens=u.input_tokens,
-                output_tokens=u.output_tokens,
-                cache_read_input_tokens=u.cache_read_input_tokens or 0,
-                cache_creation_input_tokens=u.cache_creation_input_tokens or 0,
-                latency_ms=round(latency, 1),
-                cost_usd=estimate_cost(response.model, u),
-                request_ids=[rid] if (rid := getattr(response, "_request_id", None)) else [],
-            )
+            usage = usage_from_response(response, self.model)
+            usage.latency_ms = round(latency, 1)
             span.set_attribute("llm.input_tokens", usage.input_tokens)
             span.set_attribute("llm.output_tokens", usage.output_tokens)
-            span.set_attribute("llm.cache_read_tokens", usage.cache_read_input_tokens)
             return parsed, usage
 
     async def classify(self, doc: PreparedDocument) -> ClassifyResult:

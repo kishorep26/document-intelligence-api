@@ -1,7 +1,7 @@
 """AnthropicProvider tests against a mocked HTTP transport (no network, no API key).
 
 These exercise the real SDK request serialisation and response parsing, so they catch
-mistakes in request shape (structured-output schema, PDF/image blocks, cache_control,
+mistakes in request shape (structured-output schema, PDF/image blocks,
 fallbacks) that a mocked client object would hide.
 """
 
@@ -15,7 +15,8 @@ import httpx2
 import pytest
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 
-from docai.llm.anthropic_provider import AnthropicProvider, estimate_cost
+from docai.llm import pricing
+from docai.llm.anthropic_provider import AnthropicProvider
 from docai.llm.base import LLMError, LLMRefusal, LLMTruncated, TransientLLMError, Usage
 from docai.pipeline.preprocess import PreparedDocument
 from docai.schemas.documents import DocType
@@ -84,7 +85,9 @@ async def test_classify_request_shape_and_parsing() -> None:
     block = body["messages"][0]["content"][0]
     assert block["type"] == "document"
     assert block["source"]["media_type"] == "application/pdf"
-    assert block["cache_control"] == {"type": "ephemeral"}
+    # No cache breakpoint: the two calls use different output schemas, so a cached prefix
+    # would never be read and the cache-write premium would be pure overhead.
+    assert "cache_control" not in block and "cache_control" not in body
     assert "thinking" not in body and "temperature" not in body
 
     assert result.output.doc_type == DocType.invoice
@@ -178,15 +181,86 @@ async def test_both_calls_share_a_cacheable_prefix() -> None:
     assert a["output_config"]["effort"] == b["output_config"]["effort"] == "medium"
 
 
-async def test_fallback_model_cost_is_unknown_not_zero() -> None:
+async def test_unknown_model_is_charged_worst_case_and_flagged() -> None:
     payload = {"doc_type": "invoice", "confidence": 0.9, "reason": "x"}
     body = message(payload, model="claude-some-fallback")
     p = make_provider(lambda r: httpx2.Response(200, json=body))
     out = await p.classify(PDF)
-    assert out.usage.cost_usd is None
     assert out.usage.model == "claude-some-fallback"
+    assert out.usage.cost_is_upper_bound
+    assert out.usage.cost_usd == pricing.cost(pricing.WORST_CASE, 1200, 300, 1000, 0)
     priced = Usage(provider="anthropic", model="claude-opus-5-5", cost_usd=0.01)
-    assert (priced + out.usage).cost_usd is None  # an unknown part makes the total unknown
+    total = priced + out.usage
+    assert total.cost_is_upper_bound and total.cost_usd > 0.01
+
+
+async def test_fallback_iterations_are_costed_per_model() -> None:
+    payload = {"doc_type": "invoice", "confidence": 0.9, "reason": "x"}
+    body = message(payload, model="claude-opus-4-8")
+    body["usage"]["iterations"] = [
+        {
+            "type": "message",
+            "model": "claude-opus-5-5",
+            "input_tokens": 1000,
+            "output_tokens": 50,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+        },
+        {
+            "type": "fallback_message",
+            "model": "claude-opus-4-8",
+            "input_tokens": 1000,
+            "output_tokens": 200,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+        },
+    ]
+    out = await make_provider(lambda r: httpx2.Response(200, json=body)).classify(PDF)
+    expected = pricing.cost(pricing.ANTHROPIC["claude-opus-5-5"], 1000, 50) + pricing.cost(
+        pricing.ANTHROPIC["claude-opus-4-8"], 1000, 200
+    )
+    assert out.usage.cost_usd == pytest.approx(expected)
+    assert out.usage.input_tokens == 2000 and not out.usage.cost_is_upper_bound
+
+
+def test_haiku_pricing_and_no_server_fallback() -> None:
+    small, known = pricing.anthropic_price("claude-haiku-5-5", 50_000)
+    large, _ = pricing.anthropic_price("claude-haiku-5-5", 150_000)
+    assert known and (small.input, small.output) == (0.10, 0.50)
+    assert (large.input, large.output) == (0.50, 2.50)
+    assert not AnthropicProvider(model="claude-haiku-5-5", client=object()).server_fallbacks  # type: ignore[arg-type]
+    assert AnthropicProvider(client=object()).server_fallbacks  # type: ignore[arg-type]
+
+
+async def test_sdk_does_not_retry_and_timeouts_are_not_retried() -> None:
+    assert AnthropicProvider().client.max_retries == 0
+    calls = 0
+
+    def overloaded(req: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        return httpx2.Response(529, json={"type": "error", "error": {"type": "x", "message": "m"}})
+
+    with pytest.raises(TransientLLMError):
+        await make_provider(overloaded).classify(PDF)
+    assert calls == 1
+
+    def slow(req: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ReadTimeout("timed out", request=req)
+
+    with pytest.raises(LLMError) as info:
+        await make_provider(slow).classify(PDF)
+    assert not isinstance(info.value, TransientLLMError)
+
+
+async def test_api_error_text_is_not_exposed() -> None:
+    secret = "internal detail sk-ant-SECRET in error"
+    err = {"type": "error", "error": {"type": "invalid_request_error", "message": secret}}
+    p = make_provider(lambda r: httpx2.Response(400, json=err, headers={"request-id": "req_9"}))
+    with pytest.raises(LLMError) as info:
+        await p.classify(PDF)
+    assert "SECRET" not in str(info.value)
+    assert "400" in str(info.value) and "req_9" in str(info.value)
 
 
 @pytest.mark.parametrize(
@@ -199,7 +273,3 @@ async def test_http_errors_are_classified(status: int, exc: type[Exception]) -> 
         await p.classify(PDF)
     if exc is LLMError:
         assert not isinstance(info.value, TransientLLMError)
-
-
-def test_unknown_model_has_no_cost() -> None:
-    assert estimate_cost("some-other-model", object()) is None

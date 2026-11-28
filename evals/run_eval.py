@@ -96,7 +96,7 @@ async def evaluate(provider_name: str, concurrency: int, limit: int | None) -> d
         by_type[r["doc_type"]].append(r["field_accuracy"])
         by_fmt[r["format"]].append(r["field_accuracy"])
     costs = [r["usage"]["cost_usd"] for r in ok]
-    cost_known = bool(costs) and all(c is not None for c in costs)
+    cost_upper_bound = any(r["usage"].get("cost_is_upper_bound") for r in ok)
     lat = [r["latency_ms"] for r in ok]
     tagged = [r for r in rows if r["tags"]]
     caught = sum(
@@ -124,9 +124,10 @@ async def evaluate(provider_name: str, concurrency: int, limit: int | None) -> d
         "input_tokens": sum(r["usage"]["input_tokens"] for r in ok),
         "output_tokens": sum(r["usage"]["output_tokens"] for r in ok),
         "cache_read_input_tokens": sum(r["usage"]["cache_read_input_tokens"] for r in ok),
-        # None when any document's cost is unknown (e.g. answered by an unpriced fallback).
-        "cost_usd_total": round(sum(costs), 4) if cost_known else None,
-        "cost_usd_per_doc": round(sum(costs) / len(costs), 5) if cost_known else None,
+        # Unpriced models are charged at the worst-case rate; the flag says so.
+        "cost_usd_total": round(sum(costs), 4) if costs else 0.0,
+        "cost_usd_per_doc": round(sum(costs) / len(costs), 5) if costs else 0.0,
+        "cost_is_upper_bound": cost_upper_bound,
     }
     return {"summary": summary, "rows": rows}
 
@@ -149,6 +150,7 @@ def print_report(result: dict[str, Any]) -> None:
         "cache_read_input_tokens",
         "cost_usd_total",
         "cost_usd_per_doc",
+        "cost_is_upper_bound",
     ):
         print(f"| {k} | {s[k]} |")
     print("\n| doc type | field accuracy |\n|---|---|")
@@ -173,13 +175,14 @@ def print_report(result: dict[str, Any]) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--provider", choices=["fake", "anthropic"], default="fake")
+    ap.add_argument("--provider", choices=["fake", "anthropic", "openai_compat"], default="fake")
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--limit", type=int, default=None)
     args = ap.parse_args()
     result = asyncio.run(evaluate(args.provider, args.concurrency, args.limit))
     print_report(result)
-    out = HERE / "results" / f"{args.provider}-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.json"
+    model = str(result["summary"]["model"]).replace("/", "_")
+    out = HERE / "results" / f"{args.provider}-{model}-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.json"
     out.write_text(json.dumps(result, indent=2))
     print(f"\nfull results: {out.relative_to(HERE.parent)}")
 

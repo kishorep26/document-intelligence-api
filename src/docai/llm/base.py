@@ -34,14 +34,13 @@ class Usage:
     cache_read_input_tokens: int = 0
     cache_creation_input_tokens: int = 0
     latency_ms: float = 0.0
-    cost_usd: float | None = None
+    # Always a number so budgets can be enforced. When any part was priced at the worst-case
+    # rate (unknown model), cost_is_upper_bound is True.
+    cost_usd: float = 0.0
+    cost_is_upper_bound: bool = False
     request_ids: list[str] = field(default_factory=list)
 
     def __add__(self, other: Usage) -> Usage:
-        # Unknown (None) cost is contagious: a partial sum would silently under-report spend.
-        cost = None
-        if self.cost_usd is not None and other.cost_usd is not None:
-            cost = round(self.cost_usd + other.cost_usd, 6)
         return Usage(
             provider=self.provider,
             model=self.model if self.model == other.model else f"{self.model}+{other.model}",
@@ -51,7 +50,8 @@ class Usage:
             cache_creation_input_tokens=self.cache_creation_input_tokens
             + other.cache_creation_input_tokens,
             latency_ms=round(self.latency_ms + other.latency_ms, 1),
-            cost_usd=cost,
+            cost_usd=round(self.cost_usd + other.cost_usd, 6),
+            cost_is_upper_bound=self.cost_is_upper_bound or other.cost_is_upper_bound,
             request_ids=[*self.request_ids, *other.request_ids],
         )
 
