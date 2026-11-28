@@ -121,6 +121,7 @@ async def evaluate(
             "needs_review": out.confidence.needs_review,
             "issues": [i.rule for i in out.issues if i.severity == "error"],
             "latency_ms": round(wall, 1),
+            "pred": out.result["data"],  # kept for error analysis
             "rate_limit_retries": retries,
             "usage": out.usage.as_dict(),
         }
