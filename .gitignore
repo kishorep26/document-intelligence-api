@@ -54,3 +54,4 @@ legacy/**/*.png
 legacy/**/*.jpg
 legacy/**/*.jpeg
 !legacy/Frontend/static/favicon.png
+.env*.local
