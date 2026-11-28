@@ -105,3 +105,13 @@ def test_backoff_grows_to_hours_with_jitter() -> None:
     assert all(b > a for a, b in itertools.pairwise(delays[:6]))
     assert 4.8 * 3600 <= delays[-1] <= 7.2 * 3600
     assert sum(delays) > 12 * 3600  # retries span most of a day
+
+
+@pytest.mark.parametrize(
+    "url", ["https://example.com:99999/x", "https://example.com:abc/x", "https://[::1/x"]
+)
+async def test_malformed_ports_and_brackets_are_unsafe_not_crashes(url: str) -> None:
+    with pytest.raises(UnsafeWebhookURL):
+        check_url_syntax(url, allow_private=False)
+    with pytest.raises(UnsafeWebhookURL):
+        await resolve_public(url, allow_private=True)

@@ -181,3 +181,13 @@ def test_money_math_uses_decimal() -> None:
     ok = receipt_data(line_items=items, subtotal=0.3, tax=0.0, total=0.3)
     assert validate(DocType.receipt, ok) == []
     assert "totals_add_up" in rules(DocType.receipt, {**ok, "total": 0.31})
+
+
+def test_implausible_numbers_are_issues_not_crashes() -> None:
+    for bad in (1e30, float("nan"), float("inf")):
+        issues = validate(DocType.receipt, receipt_data(total=bad, subtotal=bad))
+        assert "number_out_of_range" in {i.rule for i in issues}
+    huge_line = receipt_data(
+        line_items=[{"description": "a", "quantity": 1e20, "unit_price": 1e20, "amount": 1.0}]
+    )
+    assert "number_out_of_range" in rules(DocType.receipt, huge_line)

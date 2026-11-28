@@ -27,7 +27,12 @@ from sqlalchemy.exc import IntegrityError
 from docai.api.deps import ApiKeyDep, SessionDep, SettingsDep, StorageDep
 from docai.db.models import Document, Job, JobStatus, Review, ReviewDecision
 from docai.pipeline import confidence, validators
-from docai.pipeline.preprocess import PreprocessError, inspect_upload, sniff_media_type
+from docai.pipeline.preprocess import (
+    PreprocessError,
+    cpu_limiter,
+    inspect_upload,
+    sniff_media_type,
+)
 from docai.schemas.api import JobList, JobOut, ReviewIn
 from docai.schemas.documents import SCHEMAS, DocType
 from docai.storage import ObjectNotFound
@@ -93,7 +98,8 @@ async def submit_document(
         raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "unsupported file type")
     try:  # header-only image checks + PDF page count, off the event loop
         media_type, pages = await anyio.to_thread.run_sync(
-            lambda: inspect_upload(data, settings.max_pdf_pages)
+            lambda: inspect_upload(data, settings.max_pdf_pages, settings.max_image_pixels),
+            limiter=cpu_limiter(settings.preprocess_concurrency),
         )
     except PreprocessError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc

@@ -44,7 +44,16 @@ async def resize(
     data = await _image_bytes(file, settings.max_upload_mb)
     try:
         out = await anyio.to_thread.run_sync(
-            lambda: preprocess.resize(data, width, height, mode, format)
+            lambda: preprocess.resize(
+                data,
+                width,
+                height,
+                mode,
+                format,
+                settings.max_image_pixels,
+                settings.max_output_pixels,
+            ),
+            limiter=preprocess.cpu_limiter(settings.preprocess_concurrency),
         )
     except PreprocessError as exc:
         raise _bad(exc) from exc
@@ -62,7 +71,10 @@ async def compress(
     """Highest quality that fits under `target_kb` (downscales if quality alone is not enough)."""
     data = await _image_bytes(file, settings.max_upload_mb)
     try:
-        res = await anyio.to_thread.run_sync(lambda: preprocess.compress(data, target_kb, format))
+        res = await anyio.to_thread.run_sync(
+            lambda: preprocess.compress(data, target_kb, format, settings.max_image_pixels),
+            limiter=preprocess.cpu_limiter(settings.preprocess_concurrency),
+        )
     except PreprocessError as exc:
         raise _bad(exc) from exc
     return Response(
@@ -90,7 +102,8 @@ async def normalize(
     data = await _image_bytes(file, settings.max_upload_mb)
     try:
         out = await anyio.to_thread.run_sync(
-            lambda: preprocess.normalize(data, max_side, grayscale)
+            lambda: preprocess.normalize(data, max_side, grayscale, settings.max_image_pixels),
+            limiter=preprocess.cpu_limiter(settings.preprocess_concurrency),
         )
     except PreprocessError as exc:
         raise _bad(exc) from exc

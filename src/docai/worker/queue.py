@@ -56,21 +56,31 @@ async def claim_next(session: AsyncSession, worker_id: str) -> Job | None:
     return job
 
 
-def _owned(job_id: uuid.UUID, worker_id: str) -> Any:
-    return (Job.id == job_id) & (Job.locked_by == worker_id) & (Job.status == JobStatus.processing)
+def _owned(job_id: uuid.UUID, worker_id: str, attempt: int) -> Any:
+    # `attempt` matters because one process runs several job slots under the same worker id:
+    # if a lease expires and the *same* process reclaims the job, only the newer attempt may
+    # write.
+    return (
+        (Job.id == job_id)
+        & (Job.locked_by == worker_id)
+        & (Job.attempts == attempt)
+        & (Job.status == JobStatus.processing)
+    )
 
 
 async def fenced_update(
-    session: AsyncSession, job_id: uuid.UUID, worker_id: str, **values: Any
+    session: AsyncSession, job_id: uuid.UUID, worker_id: str, attempt: int, **values: Any
 ) -> bool:
-    """Apply ``values`` only if ``worker_id`` still holds the lease. Does not commit."""
-    result = await session.execute(update(Job).where(_owned(job_id, worker_id)).values(**values))
+    """Apply ``values`` only if this lease (worker + attempt) is still current. No commit."""
+    result = await session.execute(
+        update(Job).where(_owned(job_id, worker_id, attempt)).values(**values)
+    )
     return _rowcount(result) == 1
 
 
-async def heartbeat(session: AsyncSession, job_id: uuid.UUID, worker_id: str) -> bool:
+async def heartbeat(session: AsyncSession, job_id: uuid.UUID, worker_id: str, attempt: int) -> bool:
     """Extend the lease. Returns False if the lease has been lost."""
-    ok = await fenced_update(session, job_id, worker_id, locked_at=datetime.now(UTC))
+    ok = await fenced_update(session, job_id, worker_id, attempt, locked_at=datetime.now(UTC))
     await session.commit()
     return ok
 

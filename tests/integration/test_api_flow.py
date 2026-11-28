@@ -385,3 +385,79 @@ async def test_review_queue_pagination(
         if not cursor:
             break
     assert len(seen) == len(set(seen)) == 5
+
+
+async def test_one_bad_webhook_does_not_poison_the_batch(
+    app_client: httpx.AsyncClient,
+    api_key: ApiKey,
+    worker: Worker,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    dataset: dict[str, Any],
+) -> None:
+    for i in range(2):
+        await submit(app_client, tiny_pdf(i), f"{i}.pdf", webhook_url=f"http://127.0.0.1:9/ok{i}")
+    while await worker.run_once():
+        pass
+    async with sessionmaker() as s:  # a row that slipped past validation (legacy data)
+        first = (await s.execute(select(WebhookDelivery).limit(1))).scalar_one()
+        first.url = "https://example.com:99999/x"
+        await s.commit()
+        bad_id = first.id
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda r: httpx.Response(204))
+    ) as client:
+        await delivery.deliver_due(sessionmaker, client, max_attempts=3, allow_private=True)
+    async with sessionmaker() as s:
+        rows = {r.id: r for r in (await s.execute(select(WebhookDelivery))).scalars()}
+    assert rows[bad_id].status == DeliveryStatus.failed
+    others = [r for rid, r in rows.items() if rid != bad_id]
+    assert others and all(r.status == DeliveryStatus.delivered for r in others)
+
+
+async def test_lease_never_resends_exhausted_rows(
+    app_client: httpx.AsyncClient,
+    api_key: ApiKey,
+    worker: Worker,
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    await submit(app_client, tiny_pdf(), "x.pdf", webhook_url="http://127.0.0.1:9/h")
+    await worker.run_once()
+    async with sessionmaker() as s:  # a worker died after leasing the final attempt
+        row = (await s.execute(select(WebhookDelivery))).scalar_one()
+        row.attempts = 3
+        await s.commit()
+    sent: list[httpx.Request] = []
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda r: sent.append(r) or httpx.Response(204))
+    ) as client:
+        await delivery.deliver_due(sessionmaker, client, max_attempts=3, allow_private=True)
+    assert sent == []
+    async with sessionmaker() as s:
+        assert (await s.execute(select(WebhookDelivery))).scalar_one().status == "failed"
+
+
+async def test_malformed_webhook_url_is_422_not_500(
+    app_client: httpx.AsyncClient, api_key: ApiKey
+) -> None:
+    for url in ("https://[::1/x", "https://example.com:99999/x"):
+        r = await submit(app_client, tiny_pdf(), "x.pdf", webhook_url=url)
+        assert r.status_code == 422, url
+
+
+async def test_review_with_absurd_numbers_is_422(
+    app_client: httpx.AsyncClient, api_key: ApiKey, worker: Worker, dataset: dict[str, Any]
+) -> None:
+    sample = dataset["invoice_05"]
+    job = (await submit(app_client, sample.render(), sample.filename)).json()
+    await worker.run_once()
+    data = (await app_client.get(f"/v1/jobs/{job['id']}")).json()["result"]["data"]
+    r = await app_client.post(
+        f"/v1/review/{job['id']}",
+        json={
+            "decision": "correct",
+            "reviewer": "r",
+            "corrected_data": {**data, "total": 1e30, "subtotal": 1e30},
+        },
+    )
+    assert r.status_code == 422 and "number_out_of_range" in r.text

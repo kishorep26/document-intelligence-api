@@ -7,9 +7,11 @@ pipeline (normalize before sending pixels to a vision model).
 from __future__ import annotations
 
 import io
+import time
 from dataclasses import dataclass
 from typing import Literal
 
+import anyio
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
@@ -20,6 +22,24 @@ MIME = {"jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp"}
 VISION_NATIVE = {"image/jpeg", "image/png", "image/webp", "image/gif"}
 MAX_PIXELS = 40_000_000  # decompression-bomb guard, checked from the header before decoding
 MAX_PDF_PAGES = 50  # the Claude API accepts far more; this bounds cost and latency per job
+MAX_OUTPUT_PIXELS = 25_000_000  # resize output cap: a 1x1 PNG must not become 100 MP
+
+_limiters: dict[int, anyio.CapacityLimiter] = {}
+
+
+def cpu_limiter(slots: int) -> anyio.CapacityLimiter:
+    """Process-wide cap on concurrent image/PDF decodes (each can hold ~40 MP in memory)."""
+    if slots not in _limiters:
+        _limiters[slots] = anyio.CapacityLimiter(slots)
+    return _limiters[slots]
+
+
+def check_deadline(deadline: float | None, stage: str) -> None:
+    """Cooperative timeout. Python threads cannot be interrupted, so long steps check the
+    deadline between stages (and per PDF page); a single Pillow call is bounded by the pixel
+    caps instead."""
+    if deadline is not None and time.monotonic() > deadline:
+        raise PreprocessError(f"preprocessing exceeded its time budget (during {stage})")
 
 
 class PreprocessError(ValueError):
@@ -93,6 +113,8 @@ def resize(
     height: int | None,
     mode: Literal["fit", "exact"] = "fit",
     fmt: ImageFormat = "jpeg",
+    max_pixels: int = MAX_PIXELS,
+    max_output_pixels: int = MAX_OUTPUT_PIXELS,
 ) -> bytes:
     """Resize an image.
 
@@ -104,16 +126,18 @@ def resize(
     for v in (width, height):
         if v is not None and not 1 <= v <= 10_000:
             raise PreprocessError("dimensions must be between 1 and 10000 px")
-    img = open_image(data)
+    img = open_image(data, max_pixels)
     if mode == "exact":
         if not (width and height):
             raise PreprocessError("mode=exact needs both width and height")
+        _check_output(width, height, max_output_pixels)
         out = img.resize((width, height), Image.Resampling.LANCZOS)
     else:
         w = width or round(img.width * (height or 0) / img.height)
         h = height or round(img.height * w / img.width)
         ratio = min(w / img.width, h / img.height)  # scale to fit the box, up or down
         size = (max(1, round(img.width * ratio)), max(1, round(img.height * ratio)))
+        _check_output(*size, max_output_pixels)
         out = img.resize(size, Image.Resampling.LANCZOS)
     return encode(out, fmt, quality=95)
 
@@ -129,7 +153,17 @@ class CompressResult:
     met_target: bool
 
 
-def compress(data: bytes, target_kb: int, fmt: Literal["jpeg", "webp"] = "jpeg") -> CompressResult:
+def _check_output(w: int, h: int, max_output_pixels: int) -> None:
+    if w * h > max_output_pixels:
+        raise PreprocessError(f"output {w}x{h} exceeds {max_output_pixels:,} pixels")
+
+
+def compress(
+    data: bytes,
+    target_kb: int,
+    fmt: Literal["jpeg", "webp"] = "jpeg",
+    max_pixels: int = MAX_PIXELS,
+) -> CompressResult:
     """Smallest-loss encoding under ``target_kb``.
 
     Binary-searches encoder quality (legacy code stepped through 5 fixed values). If even
@@ -139,7 +173,8 @@ def compress(data: bytes, target_kb: int, fmt: Literal["jpeg", "webp"] = "jpeg")
     if target_kb < 5:
         raise PreprocessError("target_kb must be >= 5")
     budget = target_kb * 1024
-    img = _flatten(open_image(data)) if fmt == "jpeg" else open_image(data)
+    img = open_image(data, max_pixels)
+    img = _flatten(img) if fmt == "jpeg" else img
     scale = 1.0
     for _ in range(MAX_COMPRESS_ROUNDS):
         work = img
@@ -165,9 +200,11 @@ def compress(data: bytes, target_kb: int, fmt: Literal["jpeg", "webp"] = "jpeg")
     return CompressResult(out, 20, round(scale, 3), len(out) <= budget)
 
 
-def normalize(data: bytes, max_side: int = 2000, grayscale: bool = False) -> bytes:
+def normalize(
+    data: bytes, max_side: int = 2000, grayscale: bool = False, max_pixels: int = MAX_PIXELS
+) -> bytes:
     """EXIF-rotate, flatten, optionally grayscale, and cap the long side. Output PNG."""
-    img = open_image(data)
+    img = open_image(data, max_pixels)
     img = _flatten(img)
     if grayscale:
         img = ImageOps.grayscale(img)
@@ -194,13 +231,19 @@ def pdf_page_count(data: bytes) -> int:
         raise PreprocessError(f"unreadable PDF: {exc}") from exc
 
 
-def pdf_info(data: bytes, max_pages: int = MAX_PDF_PAGES) -> tuple[int, str]:
+def pdf_info(
+    data: bytes, max_pages: int = MAX_PDF_PAGES, deadline: float | None = None
+) -> tuple[int, str]:
     try:
         reader = PdfReader(io.BytesIO(data))
         pages = len(reader.pages)
         if pages > max_pages:
             raise PreprocessError(f"PDF has {pages} pages; the limit is {max_pages}")
-        text = "\n".join((p.extract_text() or "") for p in reader.pages)
+        chunks = []
+        for i, page in enumerate(reader.pages):
+            check_deadline(deadline, f"PDF text extraction, page {i + 1}")
+            chunks.append(page.extract_text() or "")
+        text = "\n".join(chunks)
     except (PdfReadError, ValueError, KeyError, OSError) as exc:
         if isinstance(exc, PreprocessError):
             raise
@@ -231,7 +274,12 @@ def inspect_upload(
 
 
 def prepare(
-    data: bytes, filename: str, max_side: int = 2000, max_pdf_pages: int = MAX_PDF_PAGES
+    data: bytes,
+    filename: str,
+    max_side: int = 2000,
+    max_pdf_pages: int = MAX_PDF_PAGES,
+    max_pixels: int = MAX_PIXELS,
+    deadline: float | None = None,
 ) -> PreparedDocument:
     media = sniff_media_type(data)
     if media is None:
@@ -239,12 +287,13 @@ def prepare(
             "unsupported file type (expected PDF, PNG, JPEG, WEBP, GIF, TIFF, BMP)"
         )
     if media == "application/pdf":
-        pages, text = pdf_info(data, max_pdf_pages)
+        pages, text = pdf_info(data, max_pdf_pages, deadline)
         return PreparedDocument(data, media, filename, pages, text.strip() or None)
-    img = open_image(data)  # validates the image and applies EXIF rotation
+    img = open_image(data, max_pixels)  # validates the image and applies EXIF rotation
+    check_deadline(deadline, "image decode")
     needs_resize = max(img.size) > max_side
     with Image.open(io.BytesIO(data)) as raw:
         rotated = raw.getexif().get(0x0112, 1) != 1
     if media in VISION_NATIVE and not needs_resize and not rotated:
         return PreparedDocument(data, media, filename)
-    return PreparedDocument(normalize(data, max_side), "image/png", filename)
+    return PreparedDocument(normalize(data, max_side, max_pixels=max_pixels), "image/png", filename)

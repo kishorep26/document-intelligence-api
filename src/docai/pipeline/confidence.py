@@ -17,6 +17,7 @@ uncertain.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from pydantic import BaseModel
@@ -34,6 +35,10 @@ class ConfidenceReport(BaseModel):
     reasons: list[str]
 
 
+def top_level(path: str) -> str:
+    return re.split(r"[.\[]", path.strip(), maxsplit=1)[0]
+
+
 def _present(value: Any) -> bool:
     return value not in (None, "", [])
 
@@ -49,7 +54,9 @@ def score(
     required = REQUIRED_FIELDS[doc_type]
     coverage = sum(_present(data.get(f)) for f in required) / len(required)
     present = [k for k, v in data.items() if _present(v)]
-    flagged = {f for f in uncertain_fields if f in data}
+    # Models may flag nested paths ("line_items[0].amount"); count them against the
+    # top-level field they belong to.
+    flagged = {top_level(f) for f in uncertain_fields} & set(data)
     certainty = 1.0 - (len(flagged) / len(present)) if present else 0.0
     errors = sum(i.severity == "error" for i in issues)
     warnings = sum(i.severity == "warning" for i in issues)

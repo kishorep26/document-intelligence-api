@@ -45,3 +45,10 @@ def test_uncertain_critical_field_forces_review() -> None:
     assert any("critical" in reason for reason in r.reasons)
     r = score(DocType.invoice, data, 1.0, ["customer_name"], [], 0.8)
     assert not r.needs_review  # non-critical uncertainty only lowers the score
+
+
+def test_nested_uncertain_paths_count_against_their_top_level_field() -> None:
+    data = {**FULL, "line_items": [{"description": "a", "amount": 1.0}]}
+    r = score(DocType.invoice, data, 1.0, ["line_items[0].amount"], [], 0.8)
+    assert r.needs_review  # line_items is a money field
+    assert r.components["certainty"] < 1.0

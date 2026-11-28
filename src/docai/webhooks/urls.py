@@ -14,7 +14,7 @@ from __future__ import annotations
 import ipaddress
 import socket
 from dataclasses import dataclass
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 import anyio
 
@@ -40,8 +40,18 @@ def is_public(addr: IPAddress) -> bool:
     return bool(addr.is_global) and not addr.is_multicast
 
 
+def _split(url: str) -> tuple[SplitResult, int | None]:
+    """urlsplit + port parsing; malformed URLs (bad port, unclosed IPv6 bracket) raise
+    UnsafeWebhookURL instead of a bare ValueError."""
+    try:
+        parsed = urlsplit(url)
+        return parsed, parsed.port
+    except ValueError as exc:
+        raise UnsafeWebhookURL(f"invalid webhook_url: {exc}") from exc
+
+
 def check_url_syntax(url: str, allow_private: bool) -> None:
-    parsed = urlsplit(url)
+    parsed, _port = _split(url)
     if parsed.scheme not in ("https", "http") or not parsed.hostname:
         raise UnsafeWebhookURL("webhook_url must be an absolute http(s) URL")
     if parsed.username or parsed.password:
@@ -72,9 +82,9 @@ class PinnedTarget:
 
 
 async def resolve_public(url: str, allow_private: bool) -> PinnedTarget:
-    parts = urlsplit(url)
+    parts, explicit_port = _split(url)
     host = parts.hostname or ""
-    port = parts.port or (443 if parts.scheme == "https" else 80)
+    port = explicit_port or (443 if parts.scheme == "https" else 80)
     try:
         literal: IPAddress | None = ipaddress.ip_address(host)
     except ValueError:
@@ -95,7 +105,7 @@ async def resolve_public(url: str, allow_private: bool) -> PinnedTarget:
             raise UnsafeWebhookURL(f"{host} resolves to non-public address {bad[0]}")
     addr = addresses[0]
     ip_host = f"[{addr}]" if addr.version == 6 else str(addr)
-    netloc = f"{ip_host}:{parts.port}" if parts.port else ip_host
+    netloc = f"{ip_host}:{explicit_port}" if explicit_port else ip_host
     host_header = parts.netloc.rsplit("@", 1)[-1]
     sni = host if parts.scheme == "https" and literal is None else None
     connect_url = urlunsplit((parts.scheme, netloc, parts.path or "/", parts.query, ""))

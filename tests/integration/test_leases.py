@@ -153,3 +153,24 @@ async def test_worker_loop_survives_errors(
     worker.stop()
     await asyncio.wait_for(loop, 5)
     assert (await _only_job(sessionmaker)).status == JobStatus.completed
+
+
+async def test_same_worker_id_but_older_attempt_cannot_write(
+    app_client: httpx.AsyncClient,
+    api_key: ApiKey,
+    settings: Settings,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    dataset: dict[str, Any],
+) -> None:
+    """Slots in one process share a worker id; the attempt number fences them apart."""
+    await submit(app_client, dataset["invoice_01"].render(), "i.pdf")
+    async with sessionmaker() as s:
+        old = await claim_next(s, "host:1")
+    assert old is not None and old.attempts == 1
+    async with sessionmaker() as s:  # lease expired and the same process reclaimed it
+        await s.execute(update(Job).values(attempts=2))
+        await s.commit()
+    storage = LocalStorage(settings.storage_local_dir)
+    await process_job(old, sessionmaker, storage, FakeProvider(), settings, "host:1")
+    job = await _only_job(sessionmaker)
+    assert job.status == JobStatus.processing and job.result is None

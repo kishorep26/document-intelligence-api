@@ -7,6 +7,7 @@ confidence score and the human review queue.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable, Iterable
 from datetime import date
@@ -344,5 +345,47 @@ _RULES: dict[DocType, Callable[[dict[str, Any]], Iterable[ValidationIssue]]] = {
 }
 
 
+MAX_MONEY = 1e12  # anything larger (or NaN/inf) is not a plausible document amount
+
+_NUMERIC_SCALARS = (
+    "subtotal",
+    "discount",
+    "shipping",
+    "tax",
+    "tip",
+    "total",
+    "opening_balance",
+    "closing_balance",
+)
+_NUMERIC_IN_LISTS = {
+    "line_items": ("quantity", "unit_price", "amount"),
+    "transactions": ("amount", "balance"),
+}
+
+
+def _implausible_numbers(data: dict[str, Any]) -> list[ValidationIssue]:
+    """Reject values Decimal arithmetic can't handle sensibly (1e30, NaN, inf) up front, so
+    the rules below never raise InvalidOperation."""
+    found: list[tuple[str, Any]] = [(k, data.get(k)) for k in _NUMERIC_SCALARS]
+    for list_key, fields in _NUMERIC_IN_LISTS.items():
+        for i, row in enumerate(data.get(list_key) or []):
+            found += [(f"{list_key}[{i}].{f}", row.get(f)) for f in fields]
+    issues = []
+    for path, value in found:
+        if isinstance(value, int | float) and not (math.isfinite(value) and abs(value) < MAX_MONEY):
+            issues.append(
+                ValidationIssue(
+                    rule="number_out_of_range",
+                    severity="error",
+                    field=path,
+                    message=f"{path}={value!r} is not a plausible amount",
+                )
+            )
+    return issues
+
+
 def validate(doc_type: DocType, data: dict[str, Any]) -> list[ValidationIssue]:
-    return [*_required(doc_type, data), *_RULES[doc_type](data)]
+    required = list(_required(doc_type, data))
+    if bad := _implausible_numbers(data):
+        return [*required, *bad]  # arithmetic rules are meaningless on these values
+    return [*required, *_RULES[doc_type](data)]

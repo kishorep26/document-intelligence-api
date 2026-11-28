@@ -11,7 +11,7 @@ import anyio
 from docai.core.telemetry import tracer
 from docai.llm.base import LLMProvider, Usage
 from docai.pipeline import confidence, validators
-from docai.pipeline.preprocess import PreprocessError, prepare
+from docai.pipeline.preprocess import cpu_limiter, prepare
 from docai.schemas.documents import DocType
 
 
@@ -35,6 +35,8 @@ async def run_pipeline(
     max_image_side: int = 2000,
     max_pdf_pages: int = 50,
     prepare_timeout_s: float = 60,
+    max_image_pixels: int = 40_000_000,
+    preprocess_concurrency: int = 2,
 ) -> PipelineOutput:
     timings: dict[str, float] = {}
 
@@ -43,14 +45,15 @@ async def run_pipeline(
 
     t0 = time.perf_counter()
     with tracer.start_as_current_span("pipeline.prepare"):
-        # Image decoding/resizing and PDF parsing are CPU-bound: keep them off the event loop.
-        try:
-            with anyio.fail_after(prepare_timeout_s):
-                doc = await anyio.to_thread.run_sync(
-                    lambda: prepare(data, filename, max_image_side, max_pdf_pages)
-                )
-        except TimeoutError as exc:
-            raise PreprocessError(f"preprocessing took longer than {prepare_timeout_s}s") from exc
+        # Image decoding/resizing and PDF parsing are CPU-bound: run them in a worker thread,
+        # at most `preprocess_concurrency` at a time, under a cooperative deadline.
+        deadline = time.monotonic() + prepare_timeout_s
+        doc = await anyio.to_thread.run_sync(
+            lambda: prepare(
+                data, filename, max_image_side, max_pdf_pages, max_image_pixels, deadline
+            ),
+            limiter=cpu_limiter(preprocess_concurrency),
+        )
     lap("prepare", t0)
 
     t0 = time.perf_counter()

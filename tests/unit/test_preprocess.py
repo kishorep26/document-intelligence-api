@@ -159,3 +159,35 @@ async def test_pipeline_prepare_runs_off_the_event_loop(
     sample = dataset["invoice_01"]
     await service.run_pipeline(FakeProvider(), sample.render(), "a.pdf")  # type: ignore[attr-defined]
     assert seen == [False]
+
+
+def test_cooperative_deadline() -> None:
+    import time
+
+    with pytest.raises(PreprocessError, match="time budget"):
+        preprocess.prepare(png(100, 100), "a.png", deadline=time.monotonic() - 1)
+
+
+def test_pdf_text_extraction_checks_deadline_per_page(dataset: dict[str, object]) -> None:
+    import time
+
+    sample = dataset["invoice_01"]
+    with pytest.raises(PreprocessError, match="page 1"):
+        preprocess.prepare(sample.render(), "a.pdf", deadline=time.monotonic() - 1)  # type: ignore[attr-defined]
+
+
+def test_resize_output_is_capped() -> None:
+    tiny = png(1, 1)
+    with pytest.raises(PreprocessError, match="exceeds"):
+        preprocess.resize(tiny, 10_000, 10_000)
+    with pytest.raises(PreprocessError, match="exceeds"):
+        preprocess.resize(tiny, 10_000, 10_000, mode="exact")
+    assert size(preprocess.resize(tiny, 100, 100)) == (100, 100)
+
+
+def test_pixel_limit_is_configurable_and_decodes_are_rate_limited() -> None:
+    with pytest.raises(PreprocessError, match="limit"):
+        preprocess.open_image(png(200, 200), max_pixels=10_000)
+    limiter = preprocess.cpu_limiter(2)
+    assert limiter.total_tokens == 2
+    assert preprocess.cpu_limiter(2) is limiter  # shared per process

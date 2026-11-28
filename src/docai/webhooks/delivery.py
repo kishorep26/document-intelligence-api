@@ -116,7 +116,9 @@ class _Outcome:
     permanent: bool = False
 
 
-async def _lease(sessionmaker: async_sessionmaker[AsyncSession], limit: int) -> list[_Leased]:
+async def _lease(
+    sessionmaker: async_sessionmaker[AsyncSession], limit: int, max_attempts: int
+) -> list[_Leased]:
     now = datetime.now(UTC)
     async with sessionmaker() as session:
         rows = (
@@ -134,6 +136,10 @@ async def _lease(sessionmaker: async_sessionmaker[AsyncSession], limit: int) -> 
         ).all()
         leased = []
         for row, secret in rows:
+            if row.attempts >= max_attempts:  # e.g. a worker died mid-send on the last try
+                row.status = DeliveryStatus.failed
+                row.last_error = row.last_error or "gave up: attempts exhausted"
+                continue
             row.attempts += 1
             row.next_attempt_at = now + LEASE  # if this worker dies, the row becomes due again
             leased.append(
@@ -144,6 +150,14 @@ async def _lease(sessionmaker: async_sessionmaker[AsyncSession], limit: int) -> 
 
 
 async def _send(client: httpx.AsyncClient, d: _Leased, allow_private: bool) -> _Outcome:
+    try:
+        return await _send_unchecked(client, d, allow_private)
+    except Exception as exc:  # one bad row must never poison the rest of the batch
+        log.exception("webhook.send_crash", delivery_id=str(d.id))
+        return _Outcome(False, None, f"internal error: {type(exc).__name__}", permanent=True)
+
+
+async def _send_unchecked(client: httpx.AsyncClient, d: _Leased, allow_private: bool) -> _Outcome:
     body = json.dumps(d.payload, separators=(",", ":"), sort_keys=True).encode()
     try:
         target = await resolve_public(d.url, allow_private)
@@ -177,7 +191,7 @@ async def deliver_due(
     limit: int = 20,
 ) -> int:
     """Lease due deliveries, send them concurrently, record outcomes. Returns the count sent."""
-    leased = await _lease(sessionmaker, limit)
+    leased = await _lease(sessionmaker, limit, max_attempts)
     if not leased:
         return 0
     outcomes = await asyncio.gather(*(_send(client, d, allow_private) for d in leased))

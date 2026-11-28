@@ -53,7 +53,7 @@ async def process_job(
             break
         try:
             async with sessionmaker() as session:
-                alive = await heartbeat(session, job.id, worker_id)
+                alive = await heartbeat(session, job.id, worker_id, job.attempts)
         except Exception:
             log.exception("job.heartbeat_error")
             continue  # transient DB error: keep working, the next beat may succeed
@@ -139,6 +139,8 @@ async def _run(
         max_image_side=settings.max_image_side_px,
         max_pdf_pages=settings.max_pdf_pages,
         prepare_timeout_s=settings.prepare_timeout_s,
+        max_image_pixels=settings.max_image_pixels,
+        preprocess_concurrency=settings.preprocess_concurrency,
     )
 
 
@@ -153,7 +155,7 @@ async def _write(
 ) -> bool:
     """Fenced terminal write plus (optionally) its outbox row, in one transaction."""
     async with sessionmaker() as session:
-        if not await fenced_update(session, job.id, worker_id, **values):
+        if not await fenced_update(session, job.id, worker_id, job.attempts, **values):
             await session.rollback()
             log.warning("job.lease_lost", worker_id=worker_id, phase="write")
             return False
@@ -244,8 +246,10 @@ class Worker:
                 failures = 0
             except Exception:
                 failures += 1
-                log.exception("worker.loop_error", loop=name, consecutive_failures=failures)
-                await self._sleep(min(self.settings.worker_poll_interval_s * 2**failures, 30.0))
+                if failures <= 5 or failures % 100 == 0:  # don't flood logs in an outage
+                    log.exception("worker.loop_error", loop=name, consecutive_failures=failures)
+                backoff = self.settings.worker_poll_interval_s * 2 ** min(failures, 8)
+                await self._sleep(min(backoff, 30.0))
                 continue
             if not busy:
                 await self._sleep()
