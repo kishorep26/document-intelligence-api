@@ -34,16 +34,19 @@ class Settings(BaseSettings):
     review_threshold: float = Field(0.80, ge=0.0, le=1.0)
     max_upload_mb: int = 20
     max_image_side_px: int = 2000
+    max_pdf_pages: int = 50
+    prepare_timeout_s: float = 60
 
     # Queue / worker
     worker_poll_interval_s: float = 0.5
     worker_concurrency: int = 4
     job_max_attempts: int = 3
-    job_lock_timeout_s: int = 300
+    job_lock_timeout_s: float = 300  # a lease is reclaimed after this long without a heartbeat
+    job_heartbeat_s: float = 30
 
     # Webhooks
     webhook_timeout_s: float = 10.0
-    webhook_max_attempts: int = 6
+    webhook_max_attempts: int = 12  # ~1 day of retries with the default backoff
     webhook_allow_private_hosts: bool = False
 
     # API

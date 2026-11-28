@@ -88,3 +88,74 @@ def test_prepare_routes_by_type(dataset: dict[str, object]) -> None:
         preprocess.prepare(b"not a document", "c.txt")
     with pytest.raises(PreprocessError):
         preprocess.prepare(b"\x89PNG\r\n\x1a\ncorrupt", "d.png")
+
+
+def test_pixel_limit_is_enforced_from_the_header_before_decoding() -> None:
+    # 9000 x 9000 = 81 MP: above our 40 MP limit but below Pillow's own 2x error threshold.
+    big = png(9000, 9000)
+    with pytest.raises(PreprocessError, match="limit"):
+        preprocess.open_image(big)
+    with pytest.raises(PreprocessError, match="limit"):
+        preprocess.inspect_upload(big)
+
+
+def test_multi_frame_images_are_rejected() -> None:
+    frames = [Image.new("RGB", (50, 50), c) for c in ("red", "blue")]
+    buf = io.BytesIO()
+    frames[0].save(buf, format="GIF", save_all=True, append_images=frames[1:])
+    with pytest.raises(PreprocessError, match="multi-page"):
+        preprocess.prepare(buf.getvalue(), "a.gif")
+    buf = io.BytesIO()
+    frames[0].save(buf, format="TIFF", save_all=True, append_images=frames[1:])
+    with pytest.raises(PreprocessError, match="multi-page"):
+        preprocess.inspect_upload(buf.getvalue())
+
+
+def test_pdf_page_cap() -> None:
+    from fpdf import FPDF
+
+    pdf = FPDF()
+    for _ in range(4):
+        pdf.add_page()
+    data = bytes(pdf.output())
+    assert preprocess.inspect_upload(data, max_pdf_pages=4) == ("application/pdf", 4)
+    with pytest.raises(PreprocessError, match="limit is 3"):
+        preprocess.inspect_upload(data, max_pdf_pages=3)
+    with pytest.raises(PreprocessError, match="limit is 3"):
+        preprocess.prepare(data, "a.pdf", max_pdf_pages=3)
+
+
+def test_compress_work_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+    real = preprocess.encode
+
+    def counting(*a: object, **kw: object) -> bytes:
+        nonlocal calls
+        calls += 1
+        return real(*a, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(preprocess, "encode", counting)
+    res = preprocess.compress(noisy_jpeg(1600, 1200), target_kb=5)
+    assert calls <= preprocess.MAX_COMPRESS_ROUNDS * 9 + 1
+    assert res.scale < 1.0
+
+
+async def test_pipeline_prepare_runs_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch, dataset: dict[str, object]
+) -> None:
+    import threading
+
+    from docai.llm.fake import FakeProvider
+    from docai.pipeline import service
+
+    seen: list[bool] = []
+    real = service.prepare
+
+    def spy(*a: object, **kw: object) -> preprocess.PreparedDocument:
+        seen.append(threading.current_thread() is threading.main_thread())
+        return real(*a, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(service, "prepare", spy)
+    sample = dataset["invoice_01"]
+    await service.run_pipeline(FakeProvider(), sample.render(), "a.pdf")  # type: ignore[attr-defined]
+    assert seen == [False]

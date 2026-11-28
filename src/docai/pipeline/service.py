@@ -6,10 +6,12 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+import anyio
+
 from docai.core.telemetry import tracer
 from docai.llm.base import LLMProvider, Usage
 from docai.pipeline import confidence, validators
-from docai.pipeline.preprocess import prepare
+from docai.pipeline.preprocess import PreprocessError, prepare
 from docai.schemas.documents import DocType
 
 
@@ -31,6 +33,8 @@ async def run_pipeline(
     doc_type_hint: DocType | None = None,
     review_threshold: float = 0.8,
     max_image_side: int = 2000,
+    max_pdf_pages: int = 50,
+    prepare_timeout_s: float = 60,
 ) -> PipelineOutput:
     timings: dict[str, float] = {}
 
@@ -39,7 +43,14 @@ async def run_pipeline(
 
     t0 = time.perf_counter()
     with tracer.start_as_current_span("pipeline.prepare"):
-        doc = prepare(data, filename, max_image_side)
+        # Image decoding/resizing and PDF parsing are CPU-bound: keep them off the event loop.
+        try:
+            with anyio.fail_after(prepare_timeout_s):
+                doc = await anyio.to_thread.run_sync(
+                    lambda: prepare(data, filename, max_image_side, max_pdf_pages)
+                )
+        except TimeoutError as exc:
+            raise PreprocessError(f"preprocessing took longer than {prepare_timeout_s}s") from exc
     lap("prepare", t0)
 
     t0 = time.perf_counter()

@@ -18,7 +18,8 @@ ImageFormat = Literal["jpeg", "png", "webp"]
 MIME = {"jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp"}
 # Formats Claude's vision input accepts directly; anything else is converted to PNG.
 VISION_NATIVE = {"image/jpeg", "image/png", "image/webp", "image/gif"}
-MAX_PIXELS = 50_000_000  # decompression-bomb guard
+MAX_PIXELS = 40_000_000  # decompression-bomb guard, checked from the header before decoding
+MAX_PDF_PAGES = 50  # the Claude API accepts far more; this bounds cost and latency per job
 
 
 class PreprocessError(ValueError):
@@ -44,10 +45,21 @@ def sniff_media_type(data: bytes) -> str | None:
     return None
 
 
-def open_image(data: bytes) -> Image.Image:
-    Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+def _check_header(img: Image.Image, max_pixels: int) -> None:
+    """Reject before decoding. (Pillow itself only *raises* above 2x MAX_IMAGE_PIXELS.)"""
+    w, h = img.size
+    if w * h > max_pixels:
+        raise PreprocessError(f"image is {w}x{h}; the limit is {max_pixels:,} pixels")
+    if getattr(img, "n_frames", 1) > 1:
+        raise PreprocessError(
+            "multi-page / animated images are not supported; upload a PDF or a single frame"
+        )
+
+
+def open_image(data: bytes, max_pixels: int = MAX_PIXELS) -> Image.Image:
     try:
-        img = Image.open(io.BytesIO(data))
+        img = Image.open(io.BytesIO(data))  # lazy: reads only the header
+        _check_header(img, max_pixels)
         img.load()
     except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as exc:
         raise PreprocessError(f"not a readable image: {exc}") from exc
@@ -106,6 +118,9 @@ def resize(
     return encode(out, fmt, quality=95)
 
 
+MAX_COMPRESS_ROUNDS = 4
+
+
 @dataclass
 class CompressResult:
     data: bytes
@@ -117,15 +132,16 @@ class CompressResult:
 def compress(data: bytes, target_kb: int, fmt: Literal["jpeg", "webp"] = "jpeg") -> CompressResult:
     """Smallest-loss encoding under ``target_kb``.
 
-    Binary-searches encoder quality (legacy code stepped through 5 fixed values), then
-    downsizes in 15% steps if even quality 20 is too large.
+    Binary-searches encoder quality (legacy code stepped through 5 fixed values). If even
+    quality 20 is too large, it estimates the downscale needed from the size ratio and tries
+    again. Work is bounded: at most ``MAX_COMPRESS_ROUNDS`` rounds of ~7 encodes each.
     """
     if target_kb < 5:
         raise PreprocessError("target_kb must be >= 5")
     budget = target_kb * 1024
     img = _flatten(open_image(data)) if fmt == "jpeg" else open_image(data)
     scale = 1.0
-    while True:
+    for _ in range(MAX_COMPRESS_ROUNDS):
         work = img
         if scale < 1.0:
             size = (max(1, round(img.width * scale)), max(1, round(img.height * scale)))
@@ -140,10 +156,13 @@ def compress(data: bytes, target_kb: int, fmt: Literal["jpeg", "webp"] = "jpeg")
                 hi = q - 1
         if best:
             return CompressResult(best[0], best[1], round(scale, 3), True)
-        if scale < 0.1:
-            out = encode(work, fmt, quality=20)
-            return CompressResult(out, 20, round(scale, 3), False)
-        scale *= 0.85
+        smallest = len(encode(work, fmt, quality=20))
+        # Encoded size scales roughly with pixel count, i.e. with scale squared.
+        scale *= max(0.1, min(0.9, 0.9 * (budget / smallest) ** 0.5))
+        if scale < 0.01:
+            break
+    out = encode(work, fmt, quality=20)
+    return CompressResult(out, 20, round(scale, 3), len(out) <= budget)
 
 
 def normalize(data: bytes, max_side: int = 2000, grayscale: bool = False) -> bytes:
@@ -168,24 +187,59 @@ class PreparedDocument:
     text_layer: str | None = None
 
 
-def pdf_info(data: bytes) -> tuple[int, str]:
+def pdf_page_count(data: bytes) -> int:
+    try:
+        return len(PdfReader(io.BytesIO(data)).pages)
+    except (PdfReadError, ValueError, KeyError, OSError) as exc:
+        raise PreprocessError(f"unreadable PDF: {exc}") from exc
+
+
+def pdf_info(data: bytes, max_pages: int = MAX_PDF_PAGES) -> tuple[int, str]:
     try:
         reader = PdfReader(io.BytesIO(data))
         pages = len(reader.pages)
-        text = "\n".join((p.extract_text() or "") for p in reader.pages[:50])
-    except (PdfReadError, ValueError, KeyError) as exc:
+        if pages > max_pages:
+            raise PreprocessError(f"PDF has {pages} pages; the limit is {max_pages}")
+        text = "\n".join((p.extract_text() or "") for p in reader.pages)
+    except (PdfReadError, ValueError, KeyError, OSError) as exc:
+        if isinstance(exc, PreprocessError):
+            raise
         raise PreprocessError(f"unreadable PDF: {exc}") from exc
     return pages, text
 
 
-def prepare(data: bytes, filename: str, max_side: int = 2000) -> PreparedDocument:
+def inspect_upload(
+    data: bytes, max_pdf_pages: int = MAX_PDF_PAGES, max_pixels: int = MAX_PIXELS
+) -> tuple[str, int]:
+    """Cheap checks at upload time (header-only for images). Returns (media_type, pages)."""
+    media = sniff_media_type(data)
+    if media is None:
+        raise PreprocessError("unsupported file type")
+    if media == "application/pdf":
+        pages = pdf_page_count(data)
+        if pages > max_pdf_pages:
+            raise PreprocessError(f"PDF has {pages} pages; the limit is {max_pdf_pages}")
+        if pages == 0:
+            raise PreprocessError("PDF has no pages")
+        return media, pages
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            _check_header(img, max_pixels)
+    except (UnidentifiedImageError, OSError) as exc:
+        raise PreprocessError(f"not a readable image: {exc}") from exc
+    return media, 1
+
+
+def prepare(
+    data: bytes, filename: str, max_side: int = 2000, max_pdf_pages: int = MAX_PDF_PAGES
+) -> PreparedDocument:
     media = sniff_media_type(data)
     if media is None:
         raise PreprocessError(
             "unsupported file type (expected PDF, PNG, JPEG, WEBP, GIF, TIFF, BMP)"
         )
     if media == "application/pdf":
-        pages, text = pdf_info(data)
+        pages, text = pdf_info(data, max_pdf_pages)
         return PreparedDocument(data, media, filename, pages, text.strip() or None)
     img = open_image(data)  # validates the image and applies EXIF rotation
     needs_resize = max(img.size) > max_side
