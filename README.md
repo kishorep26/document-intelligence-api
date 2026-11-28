@@ -43,14 +43,14 @@ flowchart LR
 | Concern | Implementation |
 |---|---|
 | API | FastAPI, Pydantic v2, OpenAPI at `/docs` |
-| Auth | API keys (`dai_<prefix>_<secret>`), SHA-256 hashed at rest, scoped per key |
-| Rate limiting | Per-key fixed window in Postgres (shared across replicas), `X-RateLimit-*` + `Retry-After` |
+| Auth | API keys (`dai_<prefix>_<secret>`), SHA-256 hashed at rest. Each key is a tenant: it only sees its own documents, jobs and webhooks (there are no per-key permission scopes) |
+| Rate limiting | Per-key fixed one-minute window in Postgres (shared across replicas; a client can burst up to 2x the limit across a window boundary), `X-RateLimit-*` + `Retry-After` |
 | Idempotency | `Idempotency-Key` header; same key + same request replays the job (200), different request returns 409; race-safe via unique constraint |
-| Queue | The `jobs` table, claimed with `FOR UPDATE SKIP LOCKED`; retries with backoff for transient LLM errors; stale-lock recovery |
+| Queue | The `jobs` table, claimed with `FOR UPDATE SKIP LOCKED`. Workers heartbeat a lease; all result writes are fenced on the lease owner, so a reclaimed job is never double-written. Transient LLM errors retry with backoff; a job is failed after `max_attempts` (including crashed workers) |
 | Storage | `ObjectStorage` protocol with local-disk and S3-compatible (S3, MinIO, R2) backends |
 | LLM | `LLMProvider` protocol; `AnthropicProvider` (default model `claude-opus-5-5`) and a deterministic `FakeProvider` |
 | Validation | Pure-Python rules per doc type ([validators.py](src/docai/pipeline/validators.py)) |
-| Webhooks | Transactional outbox, `DocAI-Signature: t=..,v1=..` HMAC, exponential backoff, SSRF guard (blocks private/loopback targets, re-checked after DNS resolution) |
+| Webhooks | Transactional outbox, `DocAI-Signature: t=..,v1=..` HMAC, backoff from 30 s to 6 h with jitter (12 attempts, about a day), manual redelivery. SSRF guard: the host is resolved once, every address must be public (NAT64/6to4/IPv4-mapped included), and the request connects to that checked IP with Host/SNI set to the original name |
 | Observability | structlog JSON logs with request/job ids and trace ids; OpenTelemetry spans per pipeline stage and LLM call (OTLP export when enabled) |
 | Migrations | Alembic (async), checked against the models in CI with `alembic check` |
 
@@ -63,11 +63,16 @@ flowchart LR
 - **The LLM reads, code checks.** The model is never asked to do arithmetic or checksums.
   Prompts tell it to report only what is printed and to list fields it is unsure about;
   validators then check totals, balances, dates and ID formats.
-- **Explainable confidence.** The score is a weighted mean of four visible components
-  (classification confidence, required-field coverage, model-flagged uncertainty, validation
-  result), and any validation *error* forces review. Reviewers see why an item was routed.
+- **Explainable confidence heuristic.** The score is a hand-weighted mean of four visible
+  components (classification confidence, required-field coverage, model-flagged
+  uncertainty, validation result). It is not a calibrated probability. Hard rules also force
+  review: any validation *error*, or an uncertain required/money field. Reviewers see why an
+  item was routed.
 - **Webhooks via an outbox.** Delivery rows are written in the same transaction as the job
-  status change, so an event is never lost or sent for a state that was rolled back.
+  status change, so an event is never emitted for a state that was rolled back. Delivery is
+  at-least-once with retries for about a day; after that the delivery is marked `failed`
+  and can be re-sent with `POST /v1/webhooks/{id}/redeliver`. HTTP calls are made outside
+  any database transaction.
 
 ### Claude integration
 
@@ -75,14 +80,22 @@ flowchart LR
 Python SDK:
 
 - PDFs go in as native `document` blocks and images as `image` blocks (no OCR step).
-- `messages.parse()` with a Pydantic type gives **structured outputs** constrained to the
+- **Structured outputs** (`output_config.format`) constrain the reply to the
   per-document-type JSON Schema in [`schemas/documents.py`](src/docai/schemas/documents.py).
-- Classification and extraction share a byte-identical prefix (system prompt + document block
-  with `cache_control`), so the second call can read the document from the **prompt cache**.
-  Cache hits are reported per job in `usage.cache_read_input_tokens`.
-- `effort` is `low` for classification and `medium` for extraction (configurable).
-- Server-side refusal **fallbacks** are on (`fallbacks="default"`); a final refusal fails the
-  job rather than returning partial data. 429/5xx/connection errors are retried by the worker.
+  `stop_reason` is checked before the JSON is validated: a `max_tokens` stop fails the job as
+  truncated, a `refusal` fails it as refused, and output that doesn't match the schema fails
+  it with a clear error.
+- Classification and extraction are built to share a prefix (system prompt, document block
+  with `cache_control`, and the same `effort`, since changing effort invalidates the cache)
+  so the extract call *can* reuse the cached document. **This is not verified yet:** no live
+  run has happened, and documents shorter than the model's minimum cacheable length are never
+  cached. Each job records `usage.cache_read_input_tokens`, so a live run will show it.
+- `effort` defaults to `medium` for both calls (`DOCAI_ANTHROPIC_EFFORT`).
+- Server-side refusal **fallbacks** are on (`fallbacks="default"`). If a fallback model
+  answers, `usage.model` names it and the cost is reported as unknown unless that model is in
+  the price table. If the whole chain refuses, the job fails (status `failed`, error says the
+  model declined) and nothing partial is returned. 429/5xx/connection errors are retried by
+  the worker with backoff, up to `DOCAI_JOB_MAX_ATTEMPTS`.
 - Token usage, latency, request ids and an estimated cost are stored on every job.
 
 ## Quick start
@@ -128,8 +141,10 @@ More request examples: [`examples/curl.md`](examples/curl.md).
 | `GET` | `/v1/jobs/{id}` | Job status, extracted data, validation issues, confidence, usage |
 | `GET` | `/v1/jobs` | List jobs (filter by `status`, cursor pagination) |
 | `GET` | `/v1/jobs/{id}/document` | Original file (for side-by-side review) |
-| `GET` | `/v1/review` | Jobs waiting for review, lowest confidence first |
-| `POST` | `/v1/review/{id}` | `approve`, `correct` (schema-validated `corrected_data`) or `reject` |
+| `GET` | `/v1/review` | Jobs waiting for review, lowest confidence first (cursor pagination) |
+| `POST` | `/v1/review/{id}` | `approve`, `correct` (`corrected_data` must match the schema *and* pass the business rules) or `reject`; concurrent reviews are serialised |
+| `GET` | `/v1/jobs/{id}/webhooks` | Webhook delivery attempts for a job |
+| `POST` | `/v1/webhooks/{id}/redeliver` | Send a delivery again |
 | `POST` | `/v1/preprocess/resize` / `compress` / `normalize` | Stateless image tools |
 | `GET` | `/v1/schemas`, `/v1/schemas/{doc_type}` | Supported types and their JSON Schema |
 | `GET` | `/healthz`, `/readyz` | Liveness, readiness (database + storage) |
@@ -181,8 +196,15 @@ cd web && npm run lint && npm run typecheck && npm run build
 
 Integration tests need a Postgres database (they run Alembic migrations, then truncate tables
 between tests); without `DOCAI_TEST_DATABASE_URL` they are skipped and only unit tests run.
-CI (`.github/workflows/ci.yml`) runs all of the above against a Postgres service container,
-plus `alembic check`, the offline eval, `pip-audit`, `npm audit` and Docker builds.
+CI (`.github/workflows/ci.yml`) is set up to run all of the above against a Postgres service
+container, plus `alembic check`, the offline eval, `pip-audit`, `npm audit` and Docker
+builds. **It has not run yet** (the branch has not been pushed), so treat it as untested.
+
+Upload limits: the API rejects bodies over `DOCAI_MAX_UPLOAD_MB` while streaming (before the
+multipart body is buffered or auth runs), caps PDFs at `DOCAI_MAX_PDF_PAGES`, rejects images
+over 40 MP or with multiple frames, and runs image/PDF processing in a worker thread with a
+timeout. In production, set the same body limit on the reverse proxy (e.g. nginx
+`client_max_body_size`) so oversized uploads never reach Python.
 
 The web app installs TypeScript 7 (`@typescript/native`, which provides `tsc`) next to the
 TypeScript 6 JavaScript API (`typescript`), because typescript-eslint and Next's build-time

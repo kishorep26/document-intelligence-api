@@ -1,4 +1,5 @@
 # One-command local stack:  docker compose up --build
+# Ports are bound to 127.0.0.1 only: the stack ships a well-known dev bootstrap API key.
 # API http://localhost:8000/docs  |  Playground http://localhost:3000
 # Set ANTHROPIC_API_KEY and DOCAI_LLM_PROVIDER=anthropic in .env to use Claude;
 # otherwise the deterministic fake provider runs (no network, no cost).
@@ -19,6 +20,7 @@ services:
       POSTGRES_PASSWORD: docai
       POSTGRES_DB: docai
     volumes: [pgdata:/var/lib/postgresql]
+    restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U docai"]
       interval: 2s
@@ -34,8 +36,9 @@ services:
   api:
     build: .
     environment: *docai-env
-    ports: ["8000:8000"]
+    ports: ["127.0.0.1:8000:8000"]
     volumes: [objects:/data]
+    restart: unless-stopped
     depends_on:
       migrate: { condition: service_completed_successfully }
 
@@ -44,6 +47,7 @@ services:
     command: ["docai", "worker"]
     environment: *docai-env
     volumes: [objects:/data]
+    restart: unless-stopped
     depends_on:
       migrate: { condition: service_completed_successfully }
 
@@ -52,8 +56,9 @@ services:
       context: ./web
       args:
         NEXT_PUBLIC_DOCAI_API_URL: http://localhost:8000
-    ports: ["3000:3000"]
+    ports: ["127.0.0.1:3000:3000"]
     depends_on: [api]
+    restart: unless-stopped
 
 volumes:
   pgdata:
