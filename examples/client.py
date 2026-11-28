@@ -103,7 +103,7 @@ def verify_webhook(secret: str, body: bytes, signature_header: str, tolerance_s:
     if abs(time.time() - ts) > tolerance_s:
         return False
     expected = hmac.new(secret.encode(), f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, parts.get("v1", ""))
+    return hmac.compare_digest(expected.encode(), parts.get("v1", "").encode())
 
 
 if __name__ == "__main__":

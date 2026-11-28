@@ -198,7 +198,7 @@ async def test_signed_webhook_delivery_and_retry(
     sessionmaker: async_sessionmaker[AsyncSession],
     dataset: dict[str, Any],
 ) -> None:
-    hook = "http://hooks.local/docai"
+    hook = "http://127.0.0.1:9/docai"
     job = (
         await submit(app_client, dataset["invoice_01"].render(), "i.pdf", webhook_url=hook)
     ).json()
@@ -212,15 +212,14 @@ async def test_signed_webhook_delivery_and_retry(
         return next(responses)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        async with sessionmaker() as s:
-            await delivery.deliver_due(s, client, max_attempts=5, allow_private=True)
+        await delivery.deliver_due(sessionmaker, client, max_attempts=5, allow_private=True)
         async with sessionmaker() as s:
             row = (await s.execute(select(WebhookDelivery))).scalar_one()
             assert row.status == DeliveryStatus.pending and row.attempts == 1
+            assert row.next_attempt_at > row.created_at  # backed off
             row.next_attempt_at = row.created_at  # make it due now
             await s.commit()
-        async with sessionmaker() as s:
-            await delivery.deliver_due(s, client, max_attempts=5, allow_private=True)
+        await delivery.deliver_due(sessionmaker, client, max_attempts=5, allow_private=True)
 
     async with sessionmaker() as s:
         row = (await s.execute(select(WebhookDelivery))).scalar_one()
@@ -276,3 +275,39 @@ async def test_job_status_counts(
     async with sessionmaker() as s:
         statuses = sorted(j.status.value for j in (await s.execute(select(Job))).scalars())
     assert statuses == [JobStatus.completed, JobStatus.needs_review, JobStatus.needs_review]
+
+
+async def test_webhook_http_calls_hold_no_row_locks_and_redeliver(
+    app_client: httpx.AsyncClient,
+    api_key: ApiKey,
+    worker: Worker,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    dataset: dict[str, Any],
+) -> None:
+    job = (
+        await submit(
+            app_client, dataset["invoice_01"].render(), "i.pdf", webhook_url="http://127.0.0.1:9/h"
+        )
+    ).json()
+    await worker.run_once()
+    lock_free: list[bool] = []
+
+    async def handler(req: httpx.Request) -> httpx.Response:
+        # While the request is in flight another transaction can lock the row immediately.
+        async with sessionmaker() as s:
+            rows = await s.execute(select(WebhookDelivery).with_for_update(nowait=True))
+            lock_free.append(rows.scalar_one().attempts == 1)
+            await s.rollback()
+        return httpx.Response(410)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await delivery.deliver_due(sessionmaker, client, max_attempts=1, allow_private=True)
+    assert lock_free == [True]
+
+    hooks = (await app_client.get(f"/v1/jobs/{job['id']}/webhooks")).json()
+    assert [(h["event"], h["status"], h["last_status_code"]) for h in hooks] == [
+        ("job.completed", "failed", 410)
+    ]
+    r = await app_client.post(f"/v1/webhooks/{hooks[0]['id']}/redeliver")
+    assert r.status_code == 200
+    assert r.json()["status"] == "pending" and r.json()["attempts"] == 0

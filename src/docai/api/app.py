@@ -12,7 +12,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from docai import __version__
-from docai.api.routes import documents, health, preprocess, schemas
+from docai.api.routes import documents, health, preprocess, schemas, webhooks
 from docai.core.config import Settings, get_settings
 from docai.core.logging import configure_logging, get_logger
 from docai.core.telemetry import configure_tracing, instrument_app
@@ -101,5 +101,6 @@ def create_app(
     app.include_router(documents.review_router)
     app.include_router(preprocess.router)
     app.include_router(schemas.router)
+    app.include_router(webhooks.router)
     instrument_app(app, settings.otel_enabled)
     return app

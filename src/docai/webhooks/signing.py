@@ -34,4 +34,5 @@ def verify(
     if abs(current - ts) > tolerance_s:
         return False
     expected = sign(secret, body, ts).split("v1=", 1)[1]
-    return hmac.compare_digest(expected, given)
+    # Compare bytes: compare_digest raises TypeError on non-ASCII str input.
+    return hmac.compare_digest(expected.encode(), given.encode("utf-8", "replace"))
