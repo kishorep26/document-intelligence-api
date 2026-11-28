@@ -64,6 +64,19 @@ def _amount(text: str, *labels: str) -> float | None:
     return None
 
 
+def _line_after(text: str, label: str) -> str | None:
+    """The line following a "Label: value" line (e.g. the address under "From: <vendor>")."""
+    lines = [ln.strip() for ln in text.splitlines()]
+    for i, ln in enumerate(lines[:-1]):
+        if (
+            re.match(rf"{label}\s*:", ln, re.IGNORECASE)
+            and lines[i + 1]
+            and ":" not in lines[i + 1]
+        ):
+            return lines[i + 1]
+    return None
+
+
 def _currency(text: str) -> str | None:
     m = re.search(r"\b(USD|EUR|GBP|INR|CAD|AUD)\b", text)
     if m:
@@ -112,7 +125,7 @@ def _extract(doc_type: DocType, t: str) -> dict[str, Any]:
             "invoice_date": _date(_label(t, "invoice date", "date")),
             "due_date": _date(_label(t, "due date", "payment due")),
             "vendor_name": _label(t, "from", "vendor", "seller"),
-            "vendor_address": None,
+            "vendor_address": _line_after(t, "from"),
             "customer_name": _label(t, "bill to", "customer"),
             "currency": _currency(t),
             "line_items": _line_items(t),

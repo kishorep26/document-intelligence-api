@@ -9,7 +9,7 @@ Two supported shapes:
 2. **Long-running service** (Docker, Fly.io / Railway / Render): API and `docai worker` as
    separate processes, any Postgres, S3-compatible storage. See the end of this file.
 
-Nothing here has been deployed yet.
+The Vercel shape below has been deployed once (Groq provider); the long-running shape has not.
 
 ## 1. Vercel: design and the limits it is built around
 
@@ -151,8 +151,11 @@ for anyone who can reach the site.
 
 ### 2.4 Known gaps
 
-- Not yet deployed; Vercel Blob, Neon and the Groq provider are tested against mocks /
-  local Postgres only.
+- Groq's free tier is shared per organisation: about 7,000 input tokens per minute and
+  200,000 tokens per day for `qwen/qwen3.8-27b`. An image document uses about 5.5K tokens,
+  so the demo handles only a handful of image uploads per minute, and once the daily cap is
+  used, jobs wait (shown as "busy, retrying in Ns") until Groq's reset. Use a key dedicated
+  to the demo.
 - Groq's vision models read images but not PDFs: PDFs are sent as their text layer, and a
   scanned PDF fails with a clear message. Claude reads both natively.
 - The daily cron is the only scheduled cleanup on Hobby; retention otherwise depends on

@@ -7,11 +7,10 @@ present), scores confidence from observable signals, and routes anything doubtfu
 review queue. Results are delivered by polling or by signed webhooks.
 
 > **Status:** the full pipeline, API, worker, review queue, webhooks and web playground run and
-> are covered by tests using a deterministic offline provider, including a local simulation
-> of the serverless (Vercel) mode. The Claude and Groq providers are implemented and tested
-> against mocked HTTP transports, but **neither has been run against a live API yet**, so
-> there are no LLM accuracy numbers (see [Evals](#evals)). Nothing is deployed yet; the
-> deploy path is in [docs/deploy.md](docs/deploy.md).
+> are covered by tests using a deterministic offline provider, including the serverless
+> (Vercel) mode. A Groq-backed demo has been deployed on Vercel. The Groq provider has run
+> live on part of the eval set (4 of 18 documents, see [Evals](#evals)); the Claude provider has
+> only been tested against a mocked HTTP transport, so there are no Claude numbers yet.
 
 This repository started as a 2021 Flask tool for resizing Aadhaar/PAN card photos. That code is
 archived in [`legacy/`](legacy/NOTE.md); its resize/compress features were ported into the new
@@ -197,16 +196,53 @@ The runner reports classification accuracy, field-level accuracy (per type and p
 format), how many documents were routed to review, whether the planted errors were caught,
 latency p50/p95, tokens and estimated cost.
 
-**Results so far** (provider `fake`, model `rule-based-v1`, run locally):
+The runner retries rate-limited calls (HTTP 429) after the provider's `retry-after` plus
+jitter, up to a run-wide wait budget (`--max-total-wait`), and reports retries, total wait
+and wall time.
 
-| metric | fake (rule-based baseline) | Claude / Groq |
-|---|---|---|
-| classification accuracy | 0.611 | pending: not yet run |
-| field accuracy, all docs | 0.548 | pending |
-| field accuracy, PDF | 0.986 | pending |
-| field accuracy, PNG | 0.000 | pending |
-| planted errors routed to review | 2/2 | pending |
-| p50 latency | ~2 ms | pending |
+**Offline baseline** (provider `fake`, model `rule-based-v1`, 2026-11-28, all 18 documents):
+
+| metric | value |
+|---|---|
+| classification accuracy | 0.611 |
+| field accuracy, all docs | 0.548 |
+| field accuracy, PDF / PNG | 0.986 / 0.000 |
+| planted errors caught (routed to review + specific rule fired) | 2/2 |
+| p50 latency | ~6 ms |
+
+**Live LLM results: incomplete.** Provider `openai_compat`, model `qwen/qwen3.8-27b` on
+Groq's free (`on_demand`) tier, 2026-11-28, n=1 run per document, concurrency 1. Two attempts
+were made; both were cut short by Groq's rate limits on an API key shared with another
+project (7,000 input tokens per minute, and the 200,000 tokens-per-day cap was exhausted
+during the second run). Only these documents completed:
+
+| document | field accuracy | routed to review | notes |
+|---|---|---|---|
+| invoice_01.pdf (run 1) | 1.00 | no | |
+| invoice_01.pdf (run 2) | 0.91 | no | only miss: `vendor_address` (see below) |
+| invoice_02.pdf (run 2) | 0.91 | no | only miss: `vendor_address` (see below) |
+| receipt_04.pdf (run 1) | 0.80 | yes (`line_items_sum`) | `line_items` and `currency` wrong |
+| bank_statement_01.pdf (run 1) | 0.93 | yes (`balance_reconciles`) | 1 of 3 transaction amounts matched |
+
+The other 13 documents (all 7 images, both ID cards in PDF, the forms, the planted-error
+invoice) were not processed, so there is **no image-input, ID-card or planted-error result
+for any LLM yet**, and no Claude result at all. Observed latency for completed documents was
+1.8-3.8 s per document (two calls). Token cost was $0 on Groq's free tier (the run reported
+an upper-bound estimate because no Groq price was configured).
+
+What this does and doesn't show:
+- The two `vendor_address` misses were a ground-truth bug, not a model error: the synthetic
+  invoices print the vendor address but labelled it as absent. The labels are fixed (the
+  document files are unchanged), so those two documents would score 1.00 under the
+  corrected labels, assuming the model returned the printed address verbatim (the run did
+  not store predictions; the runner now does).
+- Where the model got numbers wrong, the business rules caught it and routed the document
+  to review (`line_items_sum`, `balance_reconciles`), which is the behaviour the pipeline is
+  designed for. With one receipt and one statement it is not possible to say whether a
+  failure mode (for example unit price vs. line amount, or the sign of debits) is
+  systematic; that needs the full run.
+- To finish the eval, run it with a dedicated key on a day with unused quota (the 18
+  documents need roughly 60K tokens: about 1.4K per PDF and 5.5K per image), or with Claude.
 
 Read the baseline honestly: the fake provider is a regex extractor written against these
 synthetic templates and it cannot read images at all, so its PDF score says little about
@@ -272,7 +308,7 @@ See [docs/deploy.md](docs/deploy.md). Two shapes:
 - **Long-running service:** API and `docai worker` from one Docker image on Fly.io, Railway
   or Render (or `docker compose up` locally).
 
-Nothing is deployed yet.
+A Groq-backed demo of the Vercel shape is deployed (two projects, Neon, private Blob store).
 
 ## Security notes
 

@@ -91,11 +91,13 @@ def invoice(rng: random.Random, idx: int, fmt: Fmt, broken_total: bool = False) 
     printed_total = round(total + 100, 2) if broken_total else total
     vendor, customer = rng.choice(COMPANIES), rng.choice(CUSTOMERS)
     number = f"INV-{rng.randint(1000, 9999)}"
+    # The address line is printed under the vendor name, so it is part of the ground truth.
+    address = f"{rng.randint(10, 999)} Market Street, Springfield"
     style = idx
     lines = [
         "INVOICE",
         f"From: {vendor}",
-        f"{rng.randint(10, 999)} Market Street, Springfield",
+        address,
         f"Bill To: {customer}",
         f"Invoice Number: {number}",
         f"Invoice Date: {_fmt_date(issued, style)}",
@@ -118,7 +120,7 @@ def invoice(rng: random.Random, idx: int, fmt: Fmt, broken_total: bool = False) 
         "invoice_date": issued.isoformat(),
         "due_date": due.isoformat(),
         "vendor_name": vendor,
-        "vendor_address": None,
+        "vendor_address": address,
         "customer_name": customer,
         "currency": "USD",
         "line_items": items,
