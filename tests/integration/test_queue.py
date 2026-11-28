@@ -16,7 +16,7 @@ from docai.schemas.documents import DocType
 from docai.storage import LocalStorage
 from docai.worker.queue import claim_next, requeue_stale
 from docai.worker.runner import Worker
-from tests.integration.conftest import submit
+from tests.integration.conftest import submit, tiny_pdf
 
 
 class FlakyProvider:
@@ -39,7 +39,7 @@ async def test_skip_locked_never_double_claims(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     for i in range(6):
-        await submit(app_client, b"%PDF-1.4 " + bytes([i]), f"{i}.pdf")
+        await submit(app_client, tiny_pdf(i), f"{i}.pdf")
 
     async def claim(worker_id: str) -> list[str]:
         got = []
@@ -84,7 +84,7 @@ async def test_stale_processing_jobs_are_requeued(
     api_key: ApiKey,
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
-    await submit(app_client, b"%PDF-1.4 x", "x.pdf")
+    await submit(app_client, tiny_pdf(), "x.pdf")
     async with sessionmaker() as s:
         job = await claim_next(s, "dead-worker")
         assert job is not None
@@ -102,8 +102,7 @@ async def test_unreadable_pdf_fails_cleanly(
     worker: Worker,
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
-    job = (await submit(app_client, b"%PDF-1.4 truncated garbage", "bad.pdf")).json()
-    await worker.run_once()
-    body = (await app_client.get(f"/v1/jobs/{job['id']}")).json()
-    assert body["status"] == "failed"
-    assert "PDF" in body["error"]
+    r = await submit(app_client, b"%PDF-1.4 truncated garbage", "bad.pdf")
+    assert r.status_code == 422  # now caught at upload time
+    assert "PDF" in r.text
+    assert not await worker.run_once()

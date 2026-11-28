@@ -14,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from docai import __version__
 from docai.api.routes import documents, health, preprocess, schemas, webhooks
 from docai.core.config import Settings, get_settings
+from docai.core.limits import BodySizeLimitMiddleware
 from docai.core.logging import configure_logging, get_logger
 from docai.core.telemetry import configure_tracing, instrument_app
 from docai.db.session import make_engine, make_sessionmaker
@@ -68,12 +69,21 @@ def create_app(
         description=DESCRIPTION,
         lifespan=lifespan,
     )
+    # Multipart overhead on top of the file itself is small; allow 1 MiB of slack.
+    app.add_middleware(BodySizeLimitMiddleware, max_bytes=(settings.max_upload_mb + 1) * 2**20)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
         allow_methods=["GET", "POST"],
         allow_headers=["Authorization", "X-API-Key", "Idempotency-Key", "Content-Type"],
-        expose_headers=["X-RateLimit-Limit", "X-RateLimit-Remaining", "Idempotent-Replayed"],
+        expose_headers=[
+            "X-RateLimit-Limit",
+            "X-RateLimit-Remaining",
+            "X-RateLimit-Reset",
+            "Retry-After",
+            "Idempotent-Replayed",
+            "X-Request-ID",
+        ],
     )
 
     @app.middleware("http")

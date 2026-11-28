@@ -8,6 +8,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
+import anyio
 from fastapi import (
     APIRouter,
     File,
@@ -26,7 +27,7 @@ from sqlalchemy.exc import IntegrityError
 from docai.api.deps import ApiKeyDep, SessionDep, SettingsDep, StorageDep
 from docai.db.models import Document, Job, JobStatus, Review, ReviewDecision
 from docai.pipeline import confidence, validators
-from docai.pipeline.preprocess import sniff_media_type
+from docai.pipeline.preprocess import PreprocessError, inspect_upload, sniff_media_type
 from docai.schemas.api import JobList, JobOut, ReviewIn
 from docai.schemas.documents import SCHEMAS, DocType
 from docai.storage import ObjectNotFound
@@ -88,9 +89,14 @@ async def submit_document(
     idempotency_key: Annotated[str | None, Header(max_length=255)] = None,
 ) -> JobOut:
     data = await _read_limited(file, settings.max_upload_mb * 2**20)
-    media_type = sniff_media_type(data)
-    if media_type is None:
+    if sniff_media_type(data) is None:
         raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "unsupported file type")
+    try:  # header-only image checks + PDF page count, off the event loop
+        media_type, pages = await anyio.to_thread.run_sync(
+            lambda: inspect_upload(data, settings.max_pdf_pages)
+        )
+    except PreprocessError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
     if webhook_url:
         try:
             check_url_syntax(webhook_url, settings.webhook_allow_private_hosts)
@@ -118,6 +124,7 @@ async def submit_document(
         size_bytes=len(data),
         sha256=sha,
         storage_key=storage_key,
+        page_count=pages,
     )
     job = Job(
         api_key_id=api_key.id,

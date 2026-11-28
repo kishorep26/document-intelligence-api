@@ -19,7 +19,7 @@ from docai.schemas.documents import DocType
 from docai.storage import LocalStorage
 from docai.worker.queue import claim_next, requeue_stale
 from docai.worker.runner import Worker, process_job
-from tests.integration.conftest import submit
+from tests.integration.conftest import submit, tiny_pdf
 
 
 async def _only_job(sm: async_sessionmaker[AsyncSession]) -> Job:
@@ -96,7 +96,7 @@ async def test_poison_pill_fails_after_max_attempts(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """A job whose worker keeps dying must stop being retried."""
-    await submit(app_client, b"%PDF-1.4 x", "x.pdf", webhook_url="http://hooks.local/x")
+    await submit(app_client, tiny_pdf(), "x.pdf", webhook_url="http://hooks.local/x")
     for attempt in range(1, 4):
         async with sessionmaker() as s:
             job = await claim_next(s, f"dying-{attempt}")

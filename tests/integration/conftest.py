@@ -124,6 +124,17 @@ def worker(
     return Worker(settings, sessionmaker, LocalStorage(settings.storage_local_dir), provider)
 
 
+def tiny_pdf(tag: int | str = 0) -> bytes:
+    """A real one-page PDF whose bytes differ per ``tag`` (distinct uploads)."""
+    from fpdf import FPDF
+
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=12)
+    pdf.cell(0, 10, f"document {tag}")
+    return bytes(pdf.output())
+
+
 async def submit(
     client: httpx.AsyncClient, data: bytes, filename: str, **form: Any
 ) -> httpx.Response:

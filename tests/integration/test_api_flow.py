@@ -15,7 +15,7 @@ from docai.db.models import ApiKey, DeliveryStatus, Job, JobStatus, WebhookDeliv
 from docai.webhooks import delivery
 from docai.webhooks.signing import verify
 from docai.worker.runner import Worker
-from tests.integration.conftest import submit
+from tests.integration.conftest import submit, tiny_pdf
 
 
 async def test_health_and_ready(app_client: httpx.AsyncClient) -> None:
@@ -84,8 +84,7 @@ async def test_jobs_are_scoped_to_their_api_key(
 
 
 async def test_pagination(app_client: httpx.AsyncClient, api_key: ApiKey) -> None:
-    pdf = b"%PDF-1.4\n%%EOF"
-    ids = [(await submit(app_client, pdf + bytes([i]), f"{i}.pdf")).json()["id"] for i in range(5)]
+    ids = [(await submit(app_client, tiny_pdf(i), f"{i}.pdf")).json()["id"] for i in range(5)]
     page1 = (await app_client.get("/v1/jobs", params={"limit": 2})).json()
     page2 = (
         await app_client.get("/v1/jobs", params={"limit": 2, "cursor": page1["next_cursor"]})
@@ -108,7 +107,7 @@ async def test_idempotency(
     assert again.status_code == 200
     assert again.headers["Idempotent-Replayed"] == "true"
     assert again.json()["id"] == first.json()["id"]
-    conflict = await submit(app_client, b"%PDF-1.4 other", "x.pdf", idempotency_key="abc-123")
+    conflict = await submit(app_client, tiny_pdf("other"), "x.pdf", idempotency_key="abc-123")
     assert conflict.status_code == 409
 
 
