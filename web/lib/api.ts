@@ -43,14 +43,10 @@ export interface Job {
   usage: Record<string, unknown> | null;
   error: string | null;
   attempts: number;
+  cached: boolean;
   document: { id: string; filename: string; content_type: string; size_bytes: number };
   reviews: { id: string; decision: string; reviewer: string; created_at: string }[];
   created_at: string;
-}
-
-export interface Connection {
-  baseUrl: string;
-  apiKey: string;
 }
 
 export const TERMINAL: JobStatus[] = ["completed", "failed", "needs_review"];
@@ -64,61 +60,48 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(conn: Connection, path: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetch(`${conn.baseUrl.replace(/\/$/, "")}${path}`, {
-    ...init,
-    headers: { Authorization: `Bearer ${conn.apiKey}`, ...init.headers },
-  });
+/** Same-origin calls to this app's route handlers; the API key never reaches the browser. */
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(path, { ...init, cache: "no-store" });
   if (!res.ok) {
     let detail = res.statusText;
     try {
       const body: unknown = await res.json();
       if (body && typeof body === "object" && "detail" in body) {
-        detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
+        const d = (body as { detail: unknown }).detail;
+        detail = typeof d === "string" ? d : JSON.stringify(d);
       }
     } catch {
       // non-JSON error body
     }
-    throw new ApiError(res.status, `${res.status}: ${detail}`);
+    throw new ApiError(res.status, detail);
   }
-  return (await res.json()) as T;
+  return (res.status === 204 ? undefined : await res.json()) as T;
 }
 
-export function submitDocument(conn: Connection, file: File, docType: DocType | "") {
+export function submitDocument(source: { file: File } | { sample: string }, docType: DocType | "") {
   const form = new FormData();
-  form.append("file", file);
+  if ("file" in source) form.append("file", source.file);
+  else form.append("sample", source.sample);
   if (docType) form.append("doc_type", docType);
-  return request<Job>(conn, "/v1/documents", {
-    method: "POST",
-    body: form,
-    headers: { "Idempotency-Key": crypto.randomUUID() },
-  });
+  return request<Job>("/api/documents", { method: "POST", body: form });
 }
 
-export const getJob = (conn: Connection, id: string) => request<Job>(conn, `/v1/jobs/${id}`);
+export const getJob = (id: string) => request<Job>(`/api/jobs/${id}`);
+export const processJob = (id: string) => request<Job>(`/api/jobs/${id}/process`, { method: "POST" });
+export const deleteJob = (id: string) => request<void>(`/api/jobs/${id}`, { method: "DELETE" });
+export const myJobIds = () => request<{ jobs: string[] }>("/api/session").then((r) => r.jobs);
+export const documentUrl = (id: string) => `/api/jobs/${id}/document`;
 
-export const listJobs = (conn: Connection) =>
-  request<{ items: Job[] }>(conn, "/v1/jobs?limit=20").then((r) => r.items);
-
-export const reviewQueue = (conn: Connection) =>
-  request<{ items: Job[] }>(conn, "/v1/review").then((r) => r.items);
+export const reviewQueue = () => request<{ items: Job[] }>("/api/review").then((r) => r.items);
 
 export function submitReview(
-  conn: Connection,
   id: string,
   body: { decision: "approve" | "correct" | "reject"; reviewer: string; corrected_data?: unknown },
 ) {
-  return request<Job>(conn, `/v1/review/${id}`, {
+  return request<Job>(`/api/review/${id}`, {
     method: "POST",
     body: JSON.stringify(body),
     headers: { "Content-Type": "application/json" },
   });
-}
-
-export async function fetchDocumentBlob(conn: Connection, id: string): Promise<Blob> {
-  const res = await fetch(`${conn.baseUrl.replace(/\/$/, "")}/v1/jobs/${id}/document`, {
-    headers: { Authorization: `Bearer ${conn.apiKey}` },
-  });
-  if (!res.ok) throw new ApiError(res.status, `document download failed (${res.status})`);
-  return res.blob();
 }

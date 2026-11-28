@@ -7,8 +7,6 @@ RUN npm ci --no-fund --no-audit
 FROM node:26-alpine AS build
 WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1 NEXT_OUTPUT=standalone
-ARG NEXT_PUBLIC_DOCAI_API_URL=http://localhost:8000
-ENV NEXT_PUBLIC_DOCAI_API_URL=$NEXT_PUBLIC_DOCAI_API_URL
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 RUN npm run build

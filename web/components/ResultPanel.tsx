@@ -20,6 +20,9 @@ export function ResultPanel({ job }: { job: Job }) {
         <StatusBadge status={job.status} />
         <span className="font-medium">{job.doc_type ?? "unclassified"}</span>
         <span className="text-slate-500">confidence {pct(job.confidence)}</span>
+        {job.cached && (
+          <span className="text-slate-500">cached sample result (no LLM call)</span>
+        )}
         {usage?.latency_ms != null && (
           <span className="text-slate-500">
             {usage.model} | {Math.round(usage.latency_ms)} ms

@@ -1,10 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { reviewQueue, submitReview, type Connection, type Job } from "@/lib/api";
+import { reviewQueue, submitReview, type Job } from "@/lib/api";
 import { JobView } from "./JobView";
 
-export function ReviewQueue({ conn }: { conn: Connection }) {
+/** Operator-only view (enabled when the server has DOCAI_OPERATOR_API_KEY). */
+export function ReviewQueue() {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [selected, setSelected] = useState<Job | null>(null);
   const [draft, setDraft] = useState("");
@@ -13,12 +14,14 @@ export function ReviewQueue({ conn }: { conn: Connection }) {
   const [notice, setNotice] = useState<string | null>(null);
 
   const load = useCallback(() => {
-    reviewQueue(conn).then(setJobs, (e: unknown) => setError(String(e)));
-  }, [conn]);
+    reviewQueue().then(setJobs, (e: unknown) => setError(String(e)));
+  }, []);
 
   useEffect(() => {
-    if (conn.apiKey) load();
-  }, [conn.apiKey, load]);
+    void (async () => {
+      load();
+    })();
+  }, [load]);
 
   function select(job: Job) {
     setSelected(job);
@@ -31,9 +34,9 @@ export function ReviewQueue({ conn }: { conn: Connection }) {
     if (!selected) return;
     setError(null);
     try {
-      const body: Parameters<typeof submitReview>[2] = { decision, reviewer };
+      const body: Parameters<typeof submitReview>[1] = { decision, reviewer };
       if (decision === "correct") body.corrected_data = JSON.parse(draft) as unknown;
-      const updated = await submitReview(conn, selected.id, body);
+      const updated = await submitReview(selected.id, body);
       setNotice(`${updated.document.filename}: ${decision} -> ${updated.status}`);
       setSelected(null);
       load();
@@ -70,7 +73,7 @@ export function ReviewQueue({ conn }: { conn: Connection }) {
       </ul>
 
       {selected && (
-        <JobView conn={conn} job={selected}>
+        <JobView job={selected}>
           <div className="space-y-3 rounded-lg border border-slate-200 p-4 dark:border-slate-700">
             <h3 className="text-sm font-semibold">Review</h3>
             <label className="flex flex-col gap-1 text-sm">
