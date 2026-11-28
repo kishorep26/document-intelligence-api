@@ -7,9 +7,11 @@ present), scores confidence from observable signals, and routes anything doubtfu
 review queue. Results are delivered by polling or by signed webhooks.
 
 > **Status:** the full pipeline, API, worker, review queue, webhooks and web playground run and
-> are covered by tests using a deterministic offline provider. The Claude provider is
-> implemented and tested against a mocked HTTP transport, but **has not yet been run against
-> the live Anthropic API**, so there are no Claude accuracy numbers yet (see [Evals](#evals)).
+> are covered by tests using a deterministic offline provider, including a local simulation
+> of the serverless (Vercel) mode. The Claude and Groq providers are implemented and tested
+> against mocked HTTP transports, but **neither has been run against a live API yet**, so
+> there are no LLM accuracy numbers (see [Evals](#evals)). Nothing is deployed yet; the
+> deploy path is in [docs/deploy.md](docs/deploy.md).
 
 This repository started as a 2021 Flask tool for resizing Aadhaar/PAN card photos. That code is
 archived in [`legacy/`](legacy/NOTE.md); its resize/compress features were ported into the new
@@ -85,18 +87,31 @@ Python SDK:
   `stop_reason` is checked before the JSON is validated: a `max_tokens` stop fails the job as
   truncated, a `refusal` fails it as refused, and output that doesn't match the schema fails
   it with a clear error.
-- Classification and extraction are built to share a prefix (system prompt, document block
-  with `cache_control`, and the same `effort`, since changing effort invalidates the cache)
-  so the extract call *can* reuse the cached document. **This is not verified yet:** no live
-  run has happened, and documents shorter than the model's minimum cacheable length are never
-  cached. Each job records `usage.cache_read_input_tokens`, so a live run will show it.
+- **No prompt caching.** Classification and extraction send different output schemas, which
+  breaks a shared cached prefix, so a cache breakpoint would only add the cache-write
+  premium. The document is therefore paid for twice (once per call). Merging the two stages
+  into one call (classify-and-extract with a union schema) is the obvious next optimisation.
 - `effort` defaults to `medium` for both calls (`DOCAI_ANTHROPIC_EFFORT`).
-- Server-side refusal **fallbacks** are on (`fallbacks="default"`). If a fallback model
-  answers, `usage.model` names it and the cost is reported as unknown unless that model is in
-  the price table. If the whole chain refuses, the job fails (status `failed`, error says the
-  model declined) and nothing partial is returned. 429/5xx/connection errors are retried by
-  the worker with backoff, up to `DOCAI_JOB_MAX_ATTEMPTS`.
+- Server-side refusal **fallbacks** are on (`fallbacks="default"`), except for Claude Haiku
+  5.5, which has none. When a fallback model answers, the per-model `usage.iterations` are
+  costed separately; a model missing from the price table is charged at a worst-case rate
+  and flagged `cost_is_upper_bound`, so budgets never undercount. If the whole chain refuses,
+  the job fails (status `failed`, error says the model declined) and nothing partial is
+  returned.
+- The SDK's own retries are off (`max_retries=0`), because every retry is billed. 429/5xx and
+  connection errors are retried by the job queue with backoff, at most
+  `DOCAI_JOB_MAX_ATTEMPTS` times per job; timeouts are not retried. Provider error text is
+  logged, never returned to API clients.
 - Token usage, latency, request ids and an estimated cost are stored on every job.
+
+### Free demo provider (Groq)
+
+`DOCAI_LLM_PROVIDER=openai_compat` uses any OpenAI-compatible chat-completions API with
+image input and strict JSON-schema output; the default is Groq's `qwen/qwen3.8-27b` (vision +
+strict structured outputs, per Groq's docs). It exists so the public demo can run on a free
+tier. It is a lower-capability fallback: images only (a PDF is sent as its text layer, and a
+scanned PDF is rejected), no server-side fallbacks, no caching. Claude remains the primary,
+documented provider.
 
 ## Quick start
 
@@ -118,8 +133,15 @@ python examples/client.py evals/dataset/invoice_01.pdf   # uses the dev bootstra
 Web playground:
 
 ```bash
-cd web && npm ci && npm run dev               # http://localhost:3000, enter the API key
+cp web/.env.example web/.env.local             # set DOCAI_DEMO_API_KEY (same as the API's)
+                                               # and DOCAI_COOKIE_SECRET
+cd web && npm ci && npm run dev               # http://localhost:3000
 ```
+
+The API must run with `DOCAI_DEMO_API_KEY` set to the same value. To also get the
+review-queue tab locally, set `DOCAI_OPERATOR_API_KEY` in `web/.env.local` to a standard key
+(for example the dev bootstrap key). The playground processes jobs inline if the API runs
+with `DOCAI_PROCESSING_MODE=inline`; otherwise run `docai worker`.
 
 With Docker (one command, includes Postgres, migrations, API, worker and web):
 
@@ -141,6 +163,8 @@ More request examples: [`examples/curl.md`](examples/curl.md).
 | `GET` | `/v1/jobs/{id}` | Job status, extracted data, validation issues, confidence, usage |
 | `GET` | `/v1/jobs` | List jobs (filter by `status`, cursor pagination) |
 | `GET` | `/v1/jobs/{id}/document` | Original file (for side-by-side review) |
+| `DELETE` | `/v1/jobs/{id}` | Delete the job, its document, reviews, deliveries and stored file |
+| `POST` | `/v1/jobs/{id}/process` | Serverless mode: claim and process the job inside this request |
 | `GET` | `/v1/review` | Jobs waiting for review, lowest confidence first (cursor pagination) |
 | `POST` | `/v1/review/{id}` | `approve`, `correct` (`corrected_data` must match the schema *and* pass the business rules) or `reject`; concurrent reviews are serialised |
 | `GET` | `/v1/jobs/{id}/webhooks` | Webhook delivery attempts for a job |
@@ -162,15 +186,20 @@ Aadhaar-format number with a bad Verhoeff checksum. No real personal data is use
 python -m evals.generate                      # re-render dataset + labels.jsonl
 python -m evals.run_eval --provider fake      # offline baseline
 python -m evals.run_eval --provider anthropic # needs ANTHROPIC_API_KEY (costs money)
+python -m evals.run_eval --provider openai_compat  # needs GROQ_API_KEY
 ```
+
+Every report and results file is labelled with the provider and model that produced it
+(`evals/results/<provider>-<model>-<timestamp>.json`). Documents whose pipeline errored count
+as failures, and a planted error only counts as caught when its specific rule fired.
 
 The runner reports classification accuracy, field-level accuracy (per type and per input
 format), how many documents were routed to review, whether the planted errors were caught,
 latency p50/p95, tokens and estimated cost.
 
-**Results so far** (fake provider only, run locally):
+**Results so far** (provider `fake`, model `rule-based-v1`, run locally):
 
-| metric | fake (rule-based baseline) | Claude |
+| metric | fake (rule-based baseline) | Claude / Groq |
 |---|---|---|
 | classification accuracy | 0.611 | pending: not yet run |
 | field accuracy, all docs | 0.548 | pending |
@@ -230,9 +259,20 @@ legacy/         archived Flask app
 
 ## Deployment
 
-See [docs/deploy.md](docs/deploy.md): API and worker as two processes from one Docker image
-on Fly.io, Railway or Render, managed Postgres, S3-compatible storage, and the web app on
-Vercel. This repo is not deployed anywhere yet.
+See [docs/deploy.md](docs/deploy.md). Two shapes:
+
+- **Free public demo, all on Vercel:** the FastAPI app (`index.py`) and the Next.js playground
+  as two Vercel projects, Neon Postgres (Marketplace), a private Vercel Blob store, and Groq
+  or Claude. There is no worker: `POST /v1/jobs/{id}/process` runs the pipeline inside the
+  request under the same lease and fencing protocol, an expired lease is reclaimed on the
+  visitor's next poll, and a daily cron sweeps stragglers and purges expired data. Demo
+  visitors go through the web app's server-side proxy with a restricted demo key, a signed
+  cookie limits them to their own jobs, and a daily budget, per-visitor and per-IP quotas,
+  sample-result caching and 6-hour retention bound cost and data.
+- **Long-running service:** API and `docai worker` from one Docker image on Fly.io, Railway
+  or Render (or `docker compose up` locally).
+
+Nothing is deployed yet.
 
 ## Security notes
 
@@ -240,5 +280,9 @@ Vercel. This repo is not deployed anywhere yet.
   must sign with them (encrypt the column, or move to a KMS, before handling regulated data).
 - ID cards contain personal data. Logs never include extracted fields, but `result` JSON and
   the original files are stored; set retention and access controls before real use.
-- The playground keeps the API key in the browser's localStorage. That suits a local demo; a
-  production UI should sit behind its own login and call the API server-side.
+- The playground never holds an API key: its server-side route handlers call the API with
+  a restricted demo key, and visitors only reach jobs listed in their signed cookie. The
+  optional operator mode (`DOCAI_OPERATOR_API_KEY`, review-queue tab) is for local or
+  internal use only.
+- Demo data (documents, jobs, reviews, deliveries, files) is deleted after
+  `DOCAI_RETENTION_HOURS`; `DELETE /v1/jobs/{id}` removes a job immediately.

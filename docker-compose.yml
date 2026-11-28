@@ -9,6 +9,7 @@ x-docai-env: &docai-env
   ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
   DOCAI_STORAGE_BACKEND: ${DOCAI_STORAGE_BACKEND:-local}
   DOCAI_BOOTSTRAP_API_KEY: ${DOCAI_BOOTSTRAP_API_KEY:-dai_localdev_demo-key-change-me}
+  DOCAI_DEMO_API_KEY: ${DOCAI_DEMO_API_KEY:-dai_localweb_web-demo-key-change-me}
   DOCAI_CORS_ORIGINS: '["http://localhost:3000"]'
   DOCAI_LOG_JSON: "true"
 
@@ -52,10 +53,12 @@ services:
       migrate: { condition: service_completed_successfully }
 
   web:
-    build:
-      context: ./web
-      args:
-        NEXT_PUBLIC_DOCAI_API_URL: http://localhost:8000
+    build: ./web
+    environment:
+      DOCAI_API_URL: http://api:8000  # server-side only; the browser talks to the web app
+      DOCAI_DEMO_API_KEY: ${DOCAI_DEMO_API_KEY:-dai_localweb_web-demo-key-change-me}
+      DOCAI_COOKIE_SECRET: ${DOCAI_COOKIE_SECRET:-local-dev-cookie-secret-change-me-0123456789}
+      DOCAI_RETENTION_HOURS: "6"
     ports: ["127.0.0.1:3000:3000"]
     depends_on: [api]
     restart: unless-stopped
