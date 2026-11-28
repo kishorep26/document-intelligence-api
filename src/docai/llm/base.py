@@ -21,6 +21,10 @@ class LLMRefusal(LLMError):
     """The model declined the request (stop_reason == "refusal")."""
 
 
+class LLMTruncated(LLMError):
+    """The response hit max_tokens before the structured output was complete."""
+
+
 @dataclass
 class Usage:
     provider: str
@@ -34,12 +38,13 @@ class Usage:
     request_ids: list[str] = field(default_factory=list)
 
     def __add__(self, other: Usage) -> Usage:
+        # Unknown (None) cost is contagious: a partial sum would silently under-report spend.
         cost = None
-        if self.cost_usd is not None or other.cost_usd is not None:
-            cost = round((self.cost_usd or 0) + (other.cost_usd or 0), 6)
+        if self.cost_usd is not None and other.cost_usd is not None:
+            cost = round(self.cost_usd + other.cost_usd, 6)
         return Usage(
             provider=self.provider,
-            model=self.model,
+            model=self.model if self.model == other.model else f"{self.model}+{other.model}",
             input_tokens=self.input_tokens + other.input_tokens,
             output_tokens=self.output_tokens + other.output_tokens,
             cache_read_input_tokens=self.cache_read_input_tokens + other.cache_read_input_tokens,

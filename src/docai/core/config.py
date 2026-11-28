@@ -25,8 +25,9 @@ class Settings(BaseSettings):
     # LLM
     llm_provider: Literal["anthropic", "fake"] = "fake"
     anthropic_model: str = "claude-opus-5-5"
-    anthropic_classify_effort: Literal["low", "medium", "high"] = "low"
-    anthropic_extract_effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
+    # One effort for both calls: changing effort between requests invalidates the prompt cache.
+    anthropic_effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
+    anthropic_max_tokens: int = 16000
     anthropic_timeout_s: float = 120.0
     anthropic_server_fallbacks: bool = True
 

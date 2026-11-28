@@ -10,8 +10,8 @@ def build_provider(settings: Settings) -> LLMProvider:
 
         return AnthropicProvider(
             model=settings.anthropic_model,
-            classify_effort=settings.anthropic_classify_effort,
-            extract_effort=settings.anthropic_extract_effort,
+            effort=settings.anthropic_effort,
+            max_tokens=settings.anthropic_max_tokens,
             server_fallbacks=settings.anthropic_server_fallbacks,
             timeout_s=settings.anthropic_timeout_s,
         )
