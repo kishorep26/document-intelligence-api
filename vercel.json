@@ -1,15 +1,10 @@
 {
-    "version": 2,
-    "builds": [
-        {
-            "src": "app.py",
-            "use": "@vercel/python"
-        }
-    ],
-    "routes": [
-        {
-            "src": "/(.*)",
-            "dest": "app.py"
-        }
-    ]
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "index.py": {
+      "maxDuration": 300,
+      "excludeFiles": "{web/**,legacy/**,tests/**,evals/**,docs/**,examples/**,migrations/**,.github/**,data/**,*.md}"
+    }
+  },
+  "crons": [{ "path": "/v1/cron/sweep", "schedule": "0 4 * * *" }]
 }

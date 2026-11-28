@@ -1,0 +1,68 @@
+# One-command local stack:  docker compose up --build
+# Ports are bound to 127.0.0.1 only: the stack ships a well-known dev bootstrap API key.
+# API http://localhost:8000/docs  |  Playground http://localhost:3000
+# Set ANTHROPIC_API_KEY and DOCAI_LLM_PROVIDER=anthropic in .env to use Claude;
+# otherwise the deterministic fake provider runs (no network, no cost).
+x-docai-env: &docai-env
+  DOCAI_DATABASE_URL: postgresql+asyncpg://docai:docai@db:5432/docai
+  DOCAI_LLM_PROVIDER: ${DOCAI_LLM_PROVIDER:-fake}
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+  DOCAI_STORAGE_BACKEND: ${DOCAI_STORAGE_BACKEND:-local}
+  DOCAI_BOOTSTRAP_API_KEY: ${DOCAI_BOOTSTRAP_API_KEY:-dai_localdev_demo-key-change-me}
+  DOCAI_DEMO_API_KEY: ${DOCAI_DEMO_API_KEY:-dai_localweb_web-demo-key-change-me}
+  DOCAI_CORS_ORIGINS: '["http://localhost:3000"]'
+  DOCAI_LOG_JSON: "true"
+
+services:
+  db:
+    image: postgres:19-alpine
+    environment:
+      POSTGRES_USER: docai
+      POSTGRES_PASSWORD: docai
+      POSTGRES_DB: docai
+    volumes: [pgdata:/var/lib/postgresql]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U docai"]
+      interval: 2s
+      retries: 30
+
+  migrate:
+    build: .
+    command: ["alembic", "upgrade", "head"]
+    environment: *docai-env
+    depends_on:
+      db: { condition: service_healthy }
+
+  api:
+    build: .
+    environment: *docai-env
+    ports: ["127.0.0.1:8000:8000"]
+    volumes: [objects:/data]
+    restart: unless-stopped
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  worker:
+    build: .
+    command: ["docai", "worker"]
+    environment: *docai-env
+    volumes: [objects:/data]
+    restart: unless-stopped
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  web:
+    build: ./web
+    environment:
+      DOCAI_API_URL: http://api:8000  # server-side only; the browser talks to the web app
+      DOCAI_DEMO_API_KEY: ${DOCAI_DEMO_API_KEY:-dai_localweb_web-demo-key-change-me}
+      DOCAI_COOKIE_SECRET: ${DOCAI_COOKIE_SECRET:-local-dev-cookie-secret-change-me-0123456789}
+      DOCAI_RETENTION_HOURS: "6"
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on: [api]
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  objects:

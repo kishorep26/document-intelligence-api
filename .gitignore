@@ -1,59 +1,57 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-env/
-venv/
-ENV/
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
-
-# Flask
-instance/
-.webassets-cache
-
-# Credentials
+# --- Secrets: never commit ---
 credentials.json
 *.json.key
 .env
-.env.local
+.env.*
+!.env.example
+Vercel Document API.json
+*.pem
 
-# IDE
+# Personal / real ID sample images from the legacy project: never commit
+test images/
+/test_images/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Runtime data
+/data/
+/storage/
+evals/results/*.json
+!evals/results/.gitkeep
+
+# Node / Next.js
+web/node_modules/
+web/.next/
+web/out/
+web/next-env.d.ts
+*.tsbuildinfo
+
+# IDE / OS
 .vscode/
 .idea/
 *.swp
-*.swo
-*~
-
-# OS
 .DS_Store
 Thumbs.db
 
-# Temporary files
-*.jpeg
-*.jpg
-*.png
-!Frontend/static/favicon.png
-/tmp/
-resized.*
-reduced.*
-unreduced.*
-
 # Vercel
 .vercel
-Vercel Document API.json
+
+# Legacy untracked images (possibly ID samples) stay out of git
+legacy/**/*.png
+legacy/**/*.jpg
+legacy/**/*.jpeg
+!legacy/Frontend/static/favicon.png
+.env*.local

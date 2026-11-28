@@ -1,0 +1,82 @@
+[build-system]
+requires = ["hatchling>=1.33"]
+build-backend = "hatchling.build"
+
+[project]
+name = "docai"
+version = "0.1.0"
+description = "Document Intelligence API: upload invoices, receipts, ID cards, bank statements and forms; get validated structured JSON back."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+  "fastapi>=0.165.0",
+  "uvicorn[standard]>=0.55.0",
+  "pydantic>=2.14.4",
+  "pydantic-settings>=2.16.3",
+  "sqlalchemy[asyncio]>=2.1.9",
+  "asyncpg>=0.32.0",
+  "alembic>=1.20.1",
+  "pillow>=13.0.0",
+  "pypdf>=7.2.0",
+  "httpx>=0.29.0",
+  "anthropic>=2.14.0",
+  "structlog>=26.1.0",
+  "opentelemetry-api>=1.45.2",
+  "opentelemetry-sdk>=1.45.2",
+  "opentelemetry-exporter-otlp-proto-http>=1.45.2",
+  "opentelemetry-instrumentation-fastapi>=0.66b2",
+  "boto3>=1.44.13",
+  "python-multipart>=0.0.34",
+  "vercel-blob>=0.6.2",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=9.2.0",
+  "pytest-asyncio>=1.5.0",
+  "ruff>=0.17.6",
+  "mypy>=2.4.1",
+  "moto[s3]>=5.2.6",
+  "fpdf2>=2.9.0",
+  "pip-audit>=2.10.1",
+]
+
+[project.scripts]
+docai = "docai.cli:main"
+
+[tool.vercel]
+# The Vercel Python runtime loads this ASGI app (see docs/deploy.md).
+entrypoint = "index:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/docai"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
+pythonpath = ["."]
+filterwarnings = ["error"]
+markers = ["integration: needs a PostgreSQL database (DOCAI_TEST_DATABASE_URL)"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests", "evals"]
+extend-exclude = ["legacy", "web"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "ASYNC", "RUF"]
+ignore = ["B008", "RUF012"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = ["pydantic.mypy"]
+files = ["src/docai"]
+
+[[tool.mypy.overrides]]
+module = ["boto3.*", "botocore.*", "moto.*", "fpdf.*", "vercel.*"]
+ignore_missing_imports = true
