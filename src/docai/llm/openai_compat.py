@@ -36,10 +36,12 @@ from docai.llm.base import (
     LLMError,
     LLMRefusal,
     LLMTruncated,
+    RateLimitedError,
     TransientLLMError,
     Usage,
 )
 from docai.llm.prompts import CLASSIFY_INSTRUCTION, SYSTEM, extract_instruction
+from docai.llm.ratelimit import retry_after_seconds
 from docai.pipeline.preprocess import PreparedDocument, open_image
 from docai.schemas.documents import EXTRACTION_ENVELOPES, Classification, DocType
 
@@ -154,10 +156,16 @@ class OpenAICompatProvider:
                 raise LLMError("LLM request timed out") from exc
             except httpx.HTTPError as exc:
                 raise TransientLLMError("could not reach the LLM provider") from exc
+            if resp.status_code == 429:
+                wait = retry_after_seconds(resp.headers)
+                log.warning("llm.rate_limited", retry_after_s=wait, body=resp.text[:300])
+                raise RateLimitedError(
+                    f"rate limited by the LLM provider; retry in {wait:.0f}s", wait
+                )
             if resp.status_code >= 400:
                 log.warning("llm.http_error", status=resp.status_code, body=resp.text[:500])
                 safe = f"LLM provider returned HTTP {resp.status_code}"
-                if resp.status_code >= 500 or resp.status_code in (408, 409, 429):
+                if resp.status_code >= 500 or resp.status_code in (408, 409):
                     raise TransientLLMError(safe)
                 raise LLMError(safe)
             try:

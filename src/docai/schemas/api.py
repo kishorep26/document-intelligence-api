@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -48,6 +48,9 @@ class JobOut(BaseModel):
     error: str | None
     attempts: int
     cached: bool = Field(False, description="Result reused from an identical sample document")
+    next_attempt_at: datetime | None = Field(
+        None, description="When a queued job will be retried (e.g. after a provider rate limit)"
+    )
     webhook_url: str | None
     document: DocumentOut
     reviews: list[ReviewOut]
@@ -69,6 +72,11 @@ class JobOut(BaseModel):
             error=job.error,
             attempts=job.attempts,
             cached=job.cached_from is not None,
+            next_attempt_at=(
+                job.run_after
+                if job.status == JobStatus.queued and job.run_after > datetime.now(UTC)
+                else None
+            ),
             webhook_url=job.webhook_url,
             document=DocumentOut.model_validate(job.document),
             reviews=[ReviewOut.model_validate(r) for r in job.reviews],

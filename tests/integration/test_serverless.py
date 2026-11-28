@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from docai.api.app import create_app
 from docai.core.config import Settings
 from docai.db.models import Document, Job, JobStatus, Review, WebhookDelivery
-from docai.llm.base import ClassifyResult, ExtractResult
+from docai.llm.base import ClassifyResult, ExtractResult, RateLimitedError
 from docai.llm.fake import FakeProvider
 from docai.pipeline.preprocess import PreparedDocument
 from docai.schemas.documents import DocType
@@ -341,3 +341,87 @@ async def test_worker_mode_api_has_no_llm_client(
                 headers={"Authorization": f"Bearer {API_KEY}"},
             )
             assert r.status_code == 409
+
+
+class ThrottledOnce(PricedFake):
+    """First classify call is rate limited (HTTP 429), later calls succeed."""
+
+    throttles = 1
+
+    async def classify(self, doc: PreparedDocument) -> ClassifyResult:
+        if ThrottledOnce.throttles > 0:
+            ThrottledOnce.throttles -= 1
+            raise RateLimitedError("rate limited by the LLM provider", 30.0)
+        return await super().classify(doc)
+
+
+async def _throttled_client(
+    settings: Settings, sessionmaker: async_sessionmaker[AsyncSession], throttles: int, **kw: Any
+) -> AsyncIterator[httpx.AsyncClient]:
+    ThrottledOnce.throttles = throttles
+    PricedFake.calls = 0
+    s = settings.model_copy(update=kw)
+    app = create_app(s, storage=LocalStorage(s.storage_local_dir), provider=ThrottledOnce())
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        yield client
+
+
+async def _make_due(sessionmaker: async_sessionmaker[AsyncSession], job_id: str) -> None:
+    async with sessionmaker() as s:
+        await s.execute(update(Job).where(Job.id == job_id).values(run_after=datetime.now(UTC)))
+        await s.commit()
+
+
+async def test_rate_limited_job_is_deferred_without_using_an_attempt(
+    inline_settings: Settings,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    dataset: dict[str, Any],
+) -> None:
+    async for c in _throttled_client(inline_settings, sessionmaker, throttles=1):
+        v = as_visitor("rita")
+        job = (await upload(c, dataset["invoice_01"].render(), v)).json()
+        r = (await c.post(f"/v1/jobs/{job['id']}/process", headers=v)).json()
+        assert r["status"] == "queued"
+        assert r["attempts"] == 0  # the attempt was handed back
+        assert "rate limited" in r["error"]
+        wait = datetime.fromisoformat(r["next_attempt_at"]) - datetime.now(UTC)
+        assert timedelta(seconds=25) < wait <= timedelta(seconds=38)  # 30 s + <=25% jitter
+
+        # Polling before the wait is over does not hit the provider again.
+        again = (await c.post(f"/v1/jobs/{job['id']}/process", headers=v)).json()
+        assert again["status"] == "queued" and PricedFake.calls == 0
+
+        # The daily budget still reserves the deferred job; the quota counted it once.
+        async with sessionmaker() as s:
+            from docai.core.spend import spent_today
+
+            assert await spent_today(s, 0.05) == pytest.approx(0.05)
+            row = await s.get(Job, job["id"])
+            assert row is not None and row.rate_limit_deferrals == 1
+
+        await _make_due(sessionmaker, job["id"])
+        done = (await c.post(f"/v1/jobs/{job['id']}/process", headers=v)).json()
+        assert done["status"] == "completed" and done["attempts"] == 1
+        assert done["next_attempt_at"] is None
+
+
+async def test_rate_limit_deferrals_are_capped(
+    inline_settings: Settings,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    dataset: dict[str, Any],
+) -> None:
+    async for c in _throttled_client(
+        inline_settings, sessionmaker, throttles=10, rate_limit_max_deferrals=1
+    ):
+        v = as_visitor("sam")
+        job = (await upload(c, dataset["invoice_01"].render(), v)).json()
+        statuses = []
+        for _ in range(4):
+            r = (await c.post(f"/v1/jobs/{job['id']}/process", headers=v)).json()
+            statuses.append((r["status"], r["attempts"]))
+            await _make_due(sessionmaker, job["id"])
+        # 1st: deferred for free; then normal transient retries use attempts until max (3).
+        assert statuses == [("queued", 0), ("queued", 1), ("queued", 2), ("failed", 3)]

@@ -120,6 +120,9 @@ class Job(Base):
     webhook_url: Mapped[str | None] = mapped_column(String(2048))
 
     attempts: Mapped[int] = mapped_column(Integer, default=0)
+    # Times the job was put back because the LLM provider rate-limited us. These don't use
+    # up attempts (the request never ran), but are capped separately.
+    rate_limit_deferrals: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     max_attempts: Mapped[int] = mapped_column(Integer, default=3)
     run_after: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

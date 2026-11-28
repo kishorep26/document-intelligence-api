@@ -42,10 +42,12 @@ from docai.llm.base import (
     LLMError,
     LLMRefusal,
     LLMTruncated,
+    RateLimitedError,
     TransientLLMError,
     Usage,
 )
 from docai.llm.prompts import CLASSIFY_INSTRUCTION, SYSTEM, extract_instruction
+from docai.llm.ratelimit import retry_after_seconds
 from docai.pipeline.preprocess import PreparedDocument
 from docai.schemas.documents import EXTRACTION_ENVELOPES, Classification, DocType
 
@@ -131,7 +133,10 @@ def _status_error(exc: anthropic.APIStatusError) -> LLMError:
         error=exc.message,
     )
     safe = f"LLM provider returned HTTP {exc.status_code} (request id {exc.request_id})"
-    if exc.status_code >= 500 or exc.status_code in (408, 409, 429):
+    if exc.status_code == 429:
+        wait = retry_after_seconds(exc.response.headers)
+        return RateLimitedError(f"rate limited by the LLM provider; retry in {wait:.0f}s", wait)
+    if exc.status_code >= 500 or exc.status_code in (408, 409):
         return TransientLLMError(safe)
     return LLMError(safe)
 

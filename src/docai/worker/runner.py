@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import random
 import signal
 import socket
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -20,7 +21,7 @@ from docai.core.config import Settings
 from docai.core.logging import get_logger
 from docai.core.spend import BudgetExhausted, check_budget
 from docai.db.models import Document, Job, JobStatus
-from docai.llm.base import LLMError, LLMProvider, TransientLLMError
+from docai.llm.base import LLMError, LLMProvider, RateLimitedError, TransientLLMError
 from docai.pipeline.preprocess import PreprocessError
 from docai.pipeline.service import PipelineOutput, run_pipeline
 from docai.schemas.documents import DocType
@@ -79,29 +80,14 @@ async def process_job(
 
     try:
         out = pipeline.result()
-    except TransientLLMError as exc:
-        if job.attempts < job.max_attempts:
-            await _write(
-                sessionmaker,
-                job,
-                worker_id,
-                None,
-                cost_usd=Job.cost_usd + _partial_cost(exc),
-                status=JobStatus.queued,
-                run_after=datetime.now(UTC) + retry_delay(job.attempts),
-                error=f"retrying: {exc}",
-                locked_at=None,
-                locked_by=None,
-            )
-            log.warning("job.retry", attempt=job.attempts, error=str(exc))
+    except RateLimitedError as exc:
+        if job.rate_limit_deferrals < settings.rate_limit_max_deferrals:
+            await _defer_rate_limited(sessionmaker, job, worker_id, exc)
             return
-        await _fail(
-            sessionmaker,
-            job,
-            worker_id,
-            f"gave up after {job.attempts} attempts: {exc}",
-            _partial_cost(exc),
-        )
+        await _retry_or_fail(sessionmaker, job, worker_id, exc)
+        return
+    except TransientLLMError as exc:
+        await _retry_or_fail(sessionmaker, job, worker_id, exc)
         return
     except (LLMError, PreprocessError) as exc:
         await _fail(sessionmaker, job, worker_id, str(exc), _partial_cost(exc))
@@ -199,6 +185,65 @@ async def _write(
             )
         await session.commit()
         return True
+
+
+async def _defer_rate_limited(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    job: Job,
+    worker_id: str,
+    exc: RateLimitedError,
+) -> None:
+    """Put the job back until the provider's retry-after (+ up to 25% jitter, so a burst of
+    throttled jobs doesn't retry in lockstep). The attempt is handed back: the model never
+    ran."""
+    wait = exc.retry_after_s * random.uniform(1.0, 1.25)
+    await _write(
+        sessionmaker,
+        job,
+        worker_id,
+        None,
+        cost_usd=Job.cost_usd + _partial_cost(exc),
+        status=JobStatus.queued,
+        run_after=datetime.now(UTC) + timedelta(seconds=wait),
+        attempts=job.attempts - 1,
+        rate_limit_deferrals=Job.rate_limit_deferrals + 1,
+        error=f"rate limited by the LLM provider; retrying in {wait:.0f}s",
+        locked_at=None,
+        locked_by=None,
+    )
+    log.warning(
+        "job.rate_limited", retry_in_s=round(wait, 1), deferrals=job.rate_limit_deferrals + 1
+    )
+
+
+async def _retry_or_fail(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    job: Job,
+    worker_id: str,
+    exc: TransientLLMError,
+) -> None:
+    if job.attempts < job.max_attempts:
+        await _write(
+            sessionmaker,
+            job,
+            worker_id,
+            None,
+            cost_usd=Job.cost_usd + _partial_cost(exc),
+            status=JobStatus.queued,
+            run_after=datetime.now(UTC) + retry_delay(job.attempts),
+            error=f"retrying: {exc}",
+            locked_at=None,
+            locked_by=None,
+        )
+        log.warning("job.retry", attempt=job.attempts, error=str(exc))
+        return
+    await _fail(
+        sessionmaker,
+        job,
+        worker_id,
+        f"gave up after {job.attempts} attempts: {exc}",
+        _partial_cost(exc),
+    )
 
 
 def _partial_cost(exc: BaseException) -> float:

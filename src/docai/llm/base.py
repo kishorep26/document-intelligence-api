@@ -17,6 +17,15 @@ class TransientLLMError(LLMError):
     """Rate limits, timeouts, 5xx, connection errors: safe to retry with backoff."""
 
 
+class RateLimitedError(TransientLLMError):
+    """The provider throttled us (HTTP 429). ``retry_after_s`` is how long it asked us to wait
+    (from its headers), so callers can wait exactly that long instead of guessing."""
+
+    def __init__(self, message: str, retry_after_s: float) -> None:
+        super().__init__(message)
+        self.retry_after_s = retry_after_s
+
+
 class LLMRefusal(LLMError):
     """The model declined the request (stop_reason == "refusal")."""
 

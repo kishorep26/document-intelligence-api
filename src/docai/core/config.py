@@ -98,6 +98,9 @@ class Settings(BaseSettings):
     job_max_attempts: int = 3
     job_lock_timeout_s: float = 300  # a lease is reclaimed after this long without a heartbeat
     job_heartbeat_s: float = 30
+    # On HTTP 429 a job is re-queued for the provider's retry-after (plus jitter) without
+    # using an attempt, at most this many times; then it counts as a normal transient error.
+    rate_limit_max_deferrals: int = 20
 
     # Webhooks
     webhook_timeout_s: float = 10.0
