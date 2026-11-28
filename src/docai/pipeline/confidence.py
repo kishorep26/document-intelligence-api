@@ -1,14 +1,18 @@
-"""Explainable confidence scoring.
+"""Explainable confidence heuristic.
 
-The score is a weighted mean of four observable signals rather than a single opaque number
-from the model, so a reviewer (or a dashboard) can see *why* a document was routed:
+The score is a hand-weighted mean of four observable signals rather than a single opaque
+number from the model, so a reviewer (or a dashboard) can see *why* a document was routed.
+It is a heuristic, not a calibrated probability: the weights and threshold have not been
+fitted to labelled data (the eval report shows how routing lines up with accuracy).
 
 * classification - classifier confidence in the doc type (1.0 when the caller supplied it)
 * coverage       - fraction of the doc type's required fields that are present
 * certainty      - 1 - (fields the model flagged as uncertain / fields present)
 * validation     - 1.0 minus 0.25 per business-rule error and 0.05 per warning
 
-Any business-rule *error* routes to review regardless of the score.
+Hard rules route to review regardless of the score: any business-rule *error*, and any
+*critical* field (required for the doc type, or a money field) that the model flagged as
+uncertain.
 """
 
 from __future__ import annotations
@@ -18,7 +22,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from docai.pipeline.validators import ValidationIssue
-from docai.schemas.documents import REQUIRED_FIELDS, DocType
+from docai.schemas.documents import MONEY_FIELDS, REQUIRED_FIELDS, DocType
 
 WEIGHTS = {"classification": 0.2, "coverage": 0.3, "certainty": 0.2, "validation": 0.3}
 
@@ -58,14 +62,17 @@ def score(
     }
     total = round(sum(WEIGHTS[k] * v for k, v in components.items()), 4)
 
+    critical = flagged & (set(REQUIRED_FIELDS[doc_type]) | MONEY_FIELDS)
     reasons: list[str] = []
+    if critical:
+        reasons.append(f"uncertain critical field(s): {', '.join(sorted(critical))}")
     if total < threshold:
         reasons.append(f"score {total:.2f} below threshold {threshold:.2f}")
     if errors:
         reasons.append(f"{errors} business-rule error(s)")
     if flagged:
         reasons.append(f"model flagged uncertain: {', '.join(sorted(flagged))}")
-    needs_review = total < threshold or errors > 0
+    needs_review = total < threshold or errors > 0 or bool(critical)
     return ConfidenceReport(
         score=total, components=components, needs_review=needs_review, reasons=reasons
     )

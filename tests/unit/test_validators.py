@@ -142,3 +142,42 @@ def test_synthetic_ground_truth_is_internally_consistent(dataset: dict[str, Any]
             assert issues, sample.id
         else:
             assert not issues, (sample.id, issues)
+
+
+def receipt_data(**over: Any) -> dict[str, Any]:
+    data = {
+        "merchant_name": "Cafe",
+        "transaction_date": "2026-02-02",
+        "transaction_time": None,
+        "currency": "USD",
+        "line_items": [{"description": "x", "quantity": 1, "unit_price": 10.0, "amount": 10.0}],
+        "subtotal": None,
+        "tax": 1.0,
+        "tip": None,
+        "total": 11.0,
+        "payment_method": None,
+    }
+    return {**data, **over}
+
+
+def test_receipt_without_subtotal_compares_lines_to_total_minus_tax() -> None:
+    """Regression: items 10.00 + tax 1.00 = total 11.00 with no subtotal is consistent."""
+    assert validate(DocType.receipt, receipt_data()) == []
+    assert "line_items_sum" in rules(DocType.receipt, receipt_data(total=15.0))
+
+
+def test_discount_and_shipping_are_part_of_the_arithmetic() -> None:
+    inv = invoice(discount=5.5, shipping=3.0, total=25.04)  # 25.50 - 5.50 + 3.00 + 2.04
+    assert validate(DocType.invoice, inv) == []
+    r = receipt_data(discount=1.0, total=10.0)
+    assert validate(DocType.receipt, r) == []
+
+
+def test_money_math_uses_decimal() -> None:
+    # 0.1 + 0.2 style float error must not matter; a one-cent difference must.
+    items = [
+        {"description": str(i), "quantity": 1, "unit_price": 0.1, "amount": 0.1} for i in range(3)
+    ]
+    ok = receipt_data(line_items=items, subtotal=0.3, tax=0.0, total=0.3)
+    assert validate(DocType.receipt, ok) == []
+    assert "totals_add_up" in rules(DocType.receipt, {**ok, "total": 0.31})

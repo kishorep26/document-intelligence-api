@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable
 from datetime import date
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal
 
 from pydantic import BaseModel
@@ -17,7 +18,7 @@ from pydantic import BaseModel
 from docai.schemas.documents import REQUIRED_FIELDS, DocType
 
 Severity = Literal["error", "warning"]
-MONEY_TOLERANCE = 0.02
+CENT = Decimal("0.01")
 
 
 class ValidationIssue(BaseModel):
@@ -39,8 +40,23 @@ def parse_iso_date(value: str | None) -> date | None:
         return None
 
 
-def money_eq(a: float, b: float, tol: float = MONEY_TOLERANCE) -> bool:
-    return abs(round(a - b, 4)) <= tol
+def D(x: float | int | str | None) -> Decimal:
+    """Money as an exact Decimal (via str, so 0.1 stays 0.1), rounded to cents."""
+    if x is None:
+        return Decimal(0)
+    return Decimal(str(x)).quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def money_eq(a: Decimal, b: Decimal, tol: Decimal = Decimal(0)) -> bool:
+    """Printed totals must agree to the cent; ``tol`` allows per-line rounding."""
+    return abs(a - b) <= tol
+
+
+def _adjustments(data: dict[str, Any]) -> Decimal:
+    """Everything between the item total and the grand total (charges minus discounts)."""
+    return (
+        D(data.get("tax")) + D(data.get("tip")) + D(data.get("shipping")) - D(data.get("discount"))
+    )
 
 
 # Verhoeff checksum tables (used by Aadhaar numbers).
@@ -133,42 +149,57 @@ def _currency(data: dict[str, Any]) -> Iterable[ValidationIssue]:
 def _line_items(data: dict[str, Any]) -> Iterable[ValidationIssue]:
     for i, item in enumerate(data.get("line_items") or []):
         q, p, amt = item.get("quantity"), item.get("unit_price"), item.get("amount")
-        if q is not None and p is not None and amt is not None and not money_eq(q * p, amt):
+        if q is None or p is None or amt is None:
+            continue
+        expected = (Decimal(str(q)) * Decimal(str(p))).quantize(CENT, rounding=ROUND_HALF_UP)
+        if not money_eq(expected, D(amt), tol=CENT):  # unit prices may be rounded
             yield ValidationIssue(
                 rule="line_item_math",
                 severity="warning",
                 field=f"line_items[{i}]",
-                message=f"quantity x unit_price = {q * p:.2f} but amount = {amt:.2f}",
+                message=f"quantity x unit_price = {expected} but amount = {D(amt)}",
             )
 
 
-def _sum_lines_vs(data: dict[str, Any], target: str) -> Iterable[ValidationIssue]:
+def _totals(data: dict[str, Any]) -> Iterable[ValidationIssue]:
+    """Line items -> subtotal -> total, accounting for tax, tip, shipping and discount.
+
+    With a subtotal: lines must sum to it, and subtotal + adjustments must equal total.
+    Without one: lines + adjustments must equal total.
+    """
     items = data.get("line_items") or []
-    value = data.get(target)
-    if items and value is not None:
-        s = sum(i["amount"] for i in items)
-        if not money_eq(s, value):
-            yield ValidationIssue(
-                rule="line_items_sum",
-                severity="error",
-                field=target,
-                message=f"line items sum to {s:.2f} but {target} = {value:.2f}",
-            )
+    sub, total = data.get("subtotal"), data.get("total")
+    lines = sum((D(i["amount"]) for i in items), Decimal(0))
+    adj = _adjustments(data)
+    if items and sub is not None and not money_eq(lines, D(sub)):
+        yield ValidationIssue(
+            rule="line_items_sum",
+            severity="error",
+            field="subtotal",
+            message=f"line items sum to {lines} but subtotal = {D(sub)}",
+        )
+    if items and sub is None and total is not None and not money_eq(lines + adj, D(total)):
+        yield ValidationIssue(
+            rule="line_items_sum",
+            severity="error",
+            field="total",
+            message=f"line items {lines} + tax/tip/shipping - discount {adj} != total {D(total)}",
+        )
+    if sub is not None and total is not None and not money_eq(D(sub) + adj, D(total)):
+        yield ValidationIssue(
+            rule="totals_add_up",
+            severity="error",
+            field="total",
+            message=f"subtotal {D(sub)} + tax/tip/shipping - discount {adj} != total {D(total)}",
+        )
 
 
 def validate_invoice(data: dict[str, Any]) -> Iterable[ValidationIssue]:
     yield from _dates(data, ("invoice_date", "due_date"))
     yield from _currency(data)
     yield from _line_items(data)
-    sub, tax, total = data.get("subtotal"), data.get("tax"), data.get("total")
-    yield from _sum_lines_vs(data, "subtotal" if sub is not None else "total")
-    if sub is not None and total is not None and not money_eq(sub + (tax or 0), total):
-        yield ValidationIssue(
-            rule="totals_add_up",
-            severity="error",
-            field="total",
-            message=f"subtotal {sub:.2f} + tax {tax or 0:.2f} != total {total:.2f}",
-        )
+    yield from _totals(data)
+    total = data.get("total")
     issued, due = parse_iso_date(data.get("invoice_date")), parse_iso_date(data.get("due_date"))
     if issued and due and due < issued:
         yield ValidationIssue(
@@ -187,15 +218,7 @@ def validate_receipt(data: dict[str, Any]) -> Iterable[ValidationIssue]:
     yield from _dates(data, ("transaction_date",))
     yield from _currency(data)
     yield from _line_items(data)
-    sub, tax, tip, total = (data.get(k) for k in ("subtotal", "tax", "tip", "total"))
-    yield from _sum_lines_vs(data, "subtotal" if sub is not None else "total")
-    if sub is not None and total is not None and not money_eq(sub + (tax or 0) + (tip or 0), total):
-        yield ValidationIssue(
-            rule="totals_add_up",
-            severity="error",
-            field="total",
-            message=f"subtotal + tax + tip = {sub + (tax or 0) + (tip or 0):.2f} != {total:.2f}",
-        )
+    yield from _totals(data)
     when = parse_iso_date(data.get("transaction_date"))
     if when and when > date.today():
         yield ValidationIssue(
@@ -265,15 +288,15 @@ def validate_bank_statement(data: dict[str, Any]) -> Iterable[ValidationIssue]:
     txns = data.get("transactions") or []
     opening, closing = data.get("opening_balance"), data.get("closing_balance")
     if opening is not None and closing is not None and txns:
-        net = sum(t["amount"] for t in txns)
-        if not money_eq(opening + net, closing):
+        net = sum((D(t["amount"]) for t in txns), Decimal(0))
+        if not money_eq(D(opening) + net, D(closing)):
             yield ValidationIssue(
                 rule="balance_reconciles",
                 severity="error",
                 field="closing_balance",
-                message=f"opening {opening:.2f} + net {net:.2f} != closing {closing:.2f}",
+                message=f"opening {D(opening)} + net {net} != closing {D(closing)}",
             )
-    running = opening
+    running = D(opening) if opening is not None else None
     for i, t in enumerate(txns):
         d = parse_iso_date(t.get("date"))
         if t.get("date") and d is None:
@@ -291,16 +314,16 @@ def validate_bank_statement(data: dict[str, Any]) -> Iterable[ValidationIssue]:
                 message="transaction date outside statement period",
             )
         if running is not None:
-            running += t["amount"]
+            running += D(t["amount"])
             bal = t.get("balance")
-            if bal is not None and not money_eq(running, bal):
+            if bal is not None and not money_eq(running, D(bal)):
                 yield ValidationIssue(
                     rule="running_balance",
                     severity="warning",
                     field=f"transactions[{i}].balance",
-                    message=f"expected running balance {running:.2f}, document shows {bal:.2f}",
+                    message=f"expected running balance {running}, document shows {D(bal)}",
                 )
-                running = bal  # resync so one bad line doesn't cascade
+                running = D(bal)  # resync so one bad line doesn't cascade
 
 
 def validate_generic_form(data: dict[str, Any]) -> Iterable[ValidationIssue]:

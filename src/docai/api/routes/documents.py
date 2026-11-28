@@ -48,10 +48,13 @@ async def _read_limited(upload: UploadFile, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
-async def _get_job(session: SessionDep, api_key_id: uuid.UUID, job_id: uuid.UUID) -> Job:
-    job = (
-        await session.execute(select(Job).where(Job.id == job_id, Job.api_key_id == api_key_id))
-    ).scalar_one_or_none()
+async def _get_job(
+    session: SessionDep, api_key_id: uuid.UUID, job_id: uuid.UUID, *, lock: bool = False
+) -> Job:
+    q = select(Job).where(Job.id == job_id, Job.api_key_id == api_key_id)
+    if lock:  # serialise concurrent writers (e.g. two reviewers) on this job row
+        q = q.with_for_update(of=Job)
+    job = (await session.execute(q)).scalar_one_or_none()
     if job is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "job not found")
     return job
@@ -252,7 +255,7 @@ async def submit_review(
     session: SessionDep,
     settings: SettingsDep,
 ) -> JobOut:
-    job = await _get_job(session, api_key.id, job_id)
+    job = await _get_job(session, api_key.id, job_id, lock=True)
     if job.status != JobStatus.needs_review:
         raise HTTPException(status.HTTP_409_CONFLICT, f"job is {job.status.value}, not in review")
     result: dict[str, Any] = dict(job.result or {})
@@ -262,7 +265,7 @@ async def submit_review(
     if body.decision == ReviewDecision.correct:
         if body.corrected_data is None:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "corrected_data is required")
-        doc_type = DocType(body.doc_type or job.doc_type or DocType.generic_form)
+        doc_type = body.doc_type or DocType(job.doc_type or DocType.generic_form)
         try:
             data = SCHEMAS[doc_type].model_validate(body.corrected_data).model_dump(mode="json")
         except ValidationError as exc:
@@ -270,12 +273,26 @@ async def submit_review(
                 status.HTTP_422_UNPROCESSABLE_CONTENT, exc.errors(include_url=False)
             ) from exc
         issues = validators.validate(doc_type, data)
+        errors = [i.model_dump() for i in issues if i.severity == "error"]
+        if errors:
+            # A correction must produce data that passes the business rules; otherwise the
+            # reviewer should fix it further, approve the original as-is, or reject.
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                {"message": "corrected_data still fails validation", "issues": errors},
+            )
         report = confidence.score(doc_type, data, 1.0, [], issues, settings.review_threshold)
         result.update(doc_type=doc_type.value, data=data, uncertain_fields=[])
-        result["confidence"] = {**report.model_dump(), "needs_review": False}
+        # Human-verified: score is 1.0 in both places so they never disagree.
+        result["confidence"] = {
+            **report.model_dump(),
+            "score": 1.0,
+            "needs_review": False,
+            "reasons": ["corrected by a human reviewer"],
+        }
         job.doc_type = doc_type.value
         job.validation = [i.model_dump() for i in issues]
-        job.confidence = 1.0  # human-verified
+        job.confidence = 1.0
         job.status = JobStatus.completed
     elif body.decision == ReviewDecision.approve:
         job.status = JobStatus.completed

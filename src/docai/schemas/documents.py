@@ -45,7 +45,9 @@ class Invoice(_Strict):
     customer_name: str | None = None
     currency: str | None = Field(None, description="ISO 4217 code, e.g. USD, EUR, INR")
     line_items: list[LineItem] = Field(default_factory=list)
-    subtotal: float | None = None
+    subtotal: float | None = Field(None, description="Sum of line items before adjustments")
+    discount: float | None = Field(None, description="Total discount as a positive number")
+    shipping: float | None = Field(None, description="Shipping / delivery / handling charges")
     tax: float | None = None
     total: float | None = None
 
@@ -56,7 +58,8 @@ class Receipt(_Strict):
     transaction_time: str | None = Field(None, description="24h HH:MM, or null")
     currency: str | None = Field(None, description="ISO 4217 code")
     line_items: list[LineItem] = Field(default_factory=list)
-    subtotal: float | None = None
+    subtotal: float | None = Field(None, description="Sum of line items before adjustments")
+    discount: float | None = Field(None, description="Total discount as a positive number")
     tax: float | None = None
     tip: float | None = None
     total: float | None = None
@@ -109,6 +112,21 @@ SCHEMAS: dict[DocType, type[BaseModel]] = {
     DocType.bank_statement: BankStatement,
     DocType.generic_form: GenericForm,
 }
+
+MONEY_FIELDS = frozenset(
+    {
+        "subtotal",
+        "discount",
+        "shipping",
+        "tax",
+        "tip",
+        "total",
+        "opening_balance",
+        "closing_balance",
+        "line_items",
+        "transactions",
+    }
+)
 
 REQUIRED_FIELDS: dict[DocType, tuple[str, ...]] = {
     DocType.invoice: ("invoice_number", "invoice_date", "vendor_name", "total"),

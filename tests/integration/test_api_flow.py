@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 from typing import Any
 
@@ -311,3 +312,48 @@ async def test_webhook_http_calls_hold_no_row_locks_and_redeliver(
     r = await app_client.post(f"/v1/webhooks/{hooks[0]['id']}/redeliver")
     assert r.status_code == 200
     assert r.json()["status"] == "pending" and r.json()["attempts"] == 0
+
+
+async def test_concurrent_reviews_are_serialised(
+    app_client: httpx.AsyncClient, api_key: ApiKey, worker: Worker, dataset: dict[str, Any]
+) -> None:
+    job = (await submit(app_client, dataset["receipt_02"].render(), "r.png")).json()
+    await worker.run_once()
+    url = f"/v1/review/{job['id']}"
+    results = await asyncio.gather(
+        app_client.post(url, json={"decision": "approve", "reviewer": "a"}),
+        app_client.post(url, json={"decision": "reject", "reviewer": "b"}),
+    )
+    assert sorted(r.status_code for r in results) == [200, 409]
+    final = (await app_client.get(f"/v1/jobs/{job['id']}")).json()
+    assert len(final["reviews"]) == 1
+
+
+async def test_review_input_validation_and_consistency(
+    app_client: httpx.AsyncClient, api_key: ApiKey, worker: Worker, dataset: dict[str, Any]
+) -> None:
+    sample = dataset["invoice_05"]
+    job = (await submit(app_client, sample.render(), sample.filename)).json()
+    await worker.run_once()
+    url = f"/v1/review/{job['id']}"
+    data = (await app_client.get(f"/v1/jobs/{job['id']}")).json()["result"]["data"]
+
+    bad_type = await app_client.post(
+        url, json={"decision": "correct", "reviewer": "r", "corrected_data": data, "doc_type": "x"}
+    )
+    assert bad_type.status_code == 422  # was a 500
+
+    still_wrong = await app_client.post(
+        url, json={"decision": "correct", "reviewer": "r", "corrected_data": data}
+    )
+    assert still_wrong.status_code == 422  # correction still fails totals_add_up
+    assert "totals_add_up" in still_wrong.text
+
+    fixed = {**data, "total": round(sample.truth["total"] - 100, 2)}
+    ok = (
+        await app_client.post(
+            url, json={"decision": "correct", "reviewer": "r", "corrected_data": fixed}
+        )
+    ).json()
+    assert ok["status"] == "completed"
+    assert ok["confidence"] == ok["result"]["confidence"]["score"] == 1.0

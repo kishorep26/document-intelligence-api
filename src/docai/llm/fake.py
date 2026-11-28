@@ -15,7 +15,7 @@ from typing import Any
 
 from docai.llm.base import ClassifyResult, Extraction, ExtractResult, Usage
 from docai.pipeline.preprocess import PreparedDocument
-from docai.schemas.documents import SCHEMAS, Classification, DocType
+from docai.schemas.documents import REQUIRED_FIELDS, SCHEMAS, Classification, DocType
 
 _KEYWORDS: list[tuple[DocType, tuple[str, ...]]] = [
     (DocType.bank_statement, ("statement period", "opening balance", "account statement")),
@@ -202,6 +202,8 @@ class FakeProvider:
         text = doc.text_layer or ""
         data = _extract(doc_type, text) if text else _empty(doc_type)
         data = SCHEMAS[doc_type].model_validate(data).model_dump(mode="json")
-        missing = [k for k, v in data.items() if v in (None, "", [])]
+        # Only required fields it could not find count as "uncertain"; optional fields that
+        # are simply absent from the document (e.g. no discount) are not.
+        missing = [k for k in REQUIRED_FIELDS[doc_type] if data.get(k) in (None, "", [])]
         notes = None if text else "No text layer; the fake provider cannot read images."
         return ExtractResult(Extraction(data, missing, notes), self._usage(started))

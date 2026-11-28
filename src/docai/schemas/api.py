@@ -9,6 +9,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from docai.db.models import Job, JobStatus, ReviewDecision
+from docai.schemas.documents import DocType
 
 
 class DocumentOut(BaseModel):
@@ -86,7 +87,7 @@ class ReviewIn(BaseModel):
     corrected_data: dict[str, Any] | None = Field(
         None, description="Required when decision=correct: full data object for the doc type"
     )
-    doc_type: str | None = Field(None, description="Optionally re-label the document type")
+    doc_type: DocType | None = Field(None, description="Optionally re-label the document type")
     comment: str | None = Field(None, max_length=2000)
 
 

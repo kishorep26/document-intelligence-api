@@ -34,3 +34,14 @@ def test_warnings_only_penalise_slightly() -> None:
     r = score(DocType.invoice, FULL, 1.0, [], [w], 0.8)
     assert r.components["validation"] == 0.95
     assert not r.needs_review
+
+
+def test_uncertain_critical_field_forces_review() -> None:
+    """Regression: a clean invoice whose total the model flagged as uncertain auto-completed."""
+    data = {**FULL, "tax": 0.0, "subtotal": 1.0}
+    r = score(DocType.invoice, data, 1.0, ["total"], [], 0.8)
+    assert r.score > 0.8
+    assert r.needs_review
+    assert any("critical" in reason for reason in r.reasons)
+    r = score(DocType.invoice, data, 1.0, ["customer_name"], [], 0.8)
+    assert not r.needs_review  # non-critical uncertainty only lowers the score
