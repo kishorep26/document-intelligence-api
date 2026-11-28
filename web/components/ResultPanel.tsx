@@ -1,4 +1,5 @@
 import type { Job } from "@/lib/api";
+import { RetryNotice } from "./RetryNotice";
 import { StatusBadge } from "./StatusBadge";
 
 function pct(n: number | null | undefined) {
@@ -31,10 +32,15 @@ export function ResultPanel({ job }: { job: Job }) {
         )}
       </div>
 
-      {job.error && (
-        <p className="rounded bg-rose-50 p-2 text-rose-800 dark:bg-rose-950 dark:text-rose-200">
-          {job.error}
-        </p>
+      {job.status === "queued" && job.next_attempt_at ? (
+        <RetryNotice at={job.next_attempt_at} />
+      ) : (
+        job.error &&
+        job.status === "failed" && (
+          <p className="rounded bg-rose-50 p-2 text-rose-800 dark:bg-rose-950 dark:text-rose-200">
+            {job.error}
+          </p>
+        )
       )}
 
       {r && (

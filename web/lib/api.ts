@@ -44,6 +44,8 @@ export interface Job {
   error: string | null;
   attempts: number;
   cached: boolean;
+  /** Set while a queued job waits to be retried (e.g. the LLM provider rate-limited us). */
+  next_attempt_at: string | null;
   document: { id: string; filename: string; content_type: string; size_bytes: number };
   reviews: { id: string; decision: string; reviewer: string; created_at: string }[];
   created_at: string;

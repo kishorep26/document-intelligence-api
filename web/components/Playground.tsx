@@ -48,9 +48,14 @@ export function Playground() {
     })();
   }, [refresh]);
 
-  const kickProcessing = useCallback((id: string) => {
+  const kickProcessing = useCallback((id: string, retryAt?: string | null) => {
     const p = processing.current;
-    if (p && p.id === id && (p.inFlight || Date.now() - p.at < REPROCESS_EVERY_MS)) return;
+    const retryDue = retryAt ? Date.parse(retryAt) : null;
+    if (retryDue !== null && Date.now() < retryDue) return; // deferred by a rate limit
+    // A rate-limit wait that has just ended re-triggers at once; otherwise throttle.
+    const freshRetry = retryDue !== null && p !== null && p.at < retryDue;
+    if (p && p.id === id && (p.inFlight || (!freshRetry && Date.now() - p.at < REPROCESS_EVERY_MS)))
+      return;
     processing.current = { id, at: Date.now(), inFlight: true };
     processJob(id)
       .then((j) => setJob((cur) => (cur && cur.id === j.id ? j : cur)))
@@ -77,7 +82,7 @@ export function Playground() {
           void refresh();
           return;
         }
-        kickProcessing(jobId);
+        kickProcessing(jobId, j.next_attempt_at);
       } catch (e) {
         setError(String(e));
       }
@@ -97,7 +102,7 @@ export function Playground() {
     try {
       const created = await submitDocument(source, docType);
       setJob(created);
-      if (!TERMINAL.includes(created.status)) kickProcessing(created.id);
+      if (!TERMINAL.includes(created.status)) kickProcessing(created.id, created.next_attempt_at);
       void refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
