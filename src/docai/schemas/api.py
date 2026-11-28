@@ -47,6 +47,7 @@ class JobOut(BaseModel):
     usage: dict[str, Any] | None = Field(description="LLM tokens, latency and estimated cost")
     error: str | None
     attempts: int
+    cached: bool = Field(False, description="Result reused from an identical sample document")
     webhook_url: str | None
     document: DocumentOut
     reviews: list[ReviewOut]
@@ -67,6 +68,7 @@ class JobOut(BaseModel):
             usage=job.llm_usage,
             error=job.error,
             attempts=job.attempts,
+            cached=job.cached_from is not None,
             webhook_url=job.webhook_url,
             document=DocumentOut.model_validate(job.document),
             reviews=[ReviewOut.model_validate(r) for r in job.reviews],

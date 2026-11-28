@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 
-from docai.api.deps import ApiKeyDep, SessionDep
+from docai.api.deps import SessionDep, StandardKeyDep
 from docai.db.models import DeliveryStatus, Job, WebhookDelivery
 
 router = APIRouter(prefix="/v1", tags=["webhooks"])
@@ -36,7 +36,7 @@ class DeliveryOut(BaseModel):
     summary="Webhook deliveries for a job",
 )
 async def list_deliveries(
-    job_id: uuid.UUID, api_key: ApiKeyDep, session: SessionDep
+    job_id: uuid.UUID, api_key: StandardKeyDep, session: SessionDep
 ) -> list[DeliveryOut]:
     job = await session.get(Job, job_id)
     if job is None or job.api_key_id != api_key.id:
@@ -56,7 +56,9 @@ async def list_deliveries(
     response_model=DeliveryOut,
     summary="Queue a delivery to be sent again now (e.g. after it failed permanently)",
 )
-async def redeliver(delivery_id: uuid.UUID, api_key: ApiKeyDep, session: SessionDep) -> DeliveryOut:
+async def redeliver(
+    delivery_id: uuid.UUID, api_key: StandardKeyDep, session: SessionDep
+) -> DeliveryOut:
     row = (
         await session.execute(
             select(WebhookDelivery)

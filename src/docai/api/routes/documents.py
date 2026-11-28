@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
 import anyio
@@ -16,15 +16,33 @@ from fastapi import (
     Header,
     HTTPException,
     Query,
+    Request,
     Response,
     UploadFile,
     status,
 )
 from pydantic import ValidationError
-from sqlalchemy import and_, func, or_, select, tuple_
+from sqlalchemy import and_, delete, func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
 
-from docai.api.deps import ApiKeyDep, SessionDep, SettingsDep, StorageDep
+from docai.api.deps import (
+    ApiKeyDep,
+    SessionDep,
+    SettingsDep,
+    StandardKeyDep,
+    StorageDep,
+    VisitorDep,
+)
+from docai.core.logging import get_logger
+from docai.core.retention import maybe_purge
+from docai.core.spend import (
+    BudgetExhausted,
+    QuotaExceeded,
+    check_budget,
+    check_quotas,
+    hash_ip,
+    start_of_day,
+)
 from docai.db.models import Document, Job, JobStatus, Review, ReviewDecision
 from docai.pipeline import confidence, validators
 from docai.pipeline.preprocess import (
@@ -40,6 +58,7 @@ from docai.webhooks import delivery
 from docai.webhooks.urls import UnsafeWebhookURL, check_url_syntax
 
 router = APIRouter(prefix="/v1", tags=["documents"])
+log = get_logger(__name__)
 
 
 async def _read_limited(upload: UploadFile, max_bytes: int) -> bytes:
@@ -55,9 +74,20 @@ async def _read_limited(upload: UploadFile, max_bytes: int) -> bytes:
 
 
 async def _get_job(
-    session: SessionDep, api_key_id: uuid.UUID, job_id: uuid.UUID, *, lock: bool = False
+    session: SessionDep,
+    api_key_id: uuid.UUID,
+    job_id: uuid.UUID,
+    *,
+    lock: bool = False,
+    visitor_id: str | None = None,
+    demo: bool = False,
+    fresh: bool = False,
 ) -> Job:
     q = select(Job).where(Job.id == job_id, Job.api_key_id == api_key_id)
+    if demo:  # the demo proxy may only touch the calling visitor's own jobs
+        q = q.where(Job.visitor_id == (visitor_id or "-"))
+    if fresh:  # re-read rows another session changed (e.g. after inline processing)
+        q = q.execution_options(populate_existing=True)
     if lock:  # serialise concurrent writers (e.g. two reviewers) on this job row
         q = q.with_for_update(of=Job)
     job = (await session.execute(q)).scalar_one_or_none()
@@ -79,11 +109,13 @@ async def _get_job(
     },
 )
 async def submit_document(
+    request: Request,
     response: Response,
     api_key: ApiKeyDep,
     session: SessionDep,
     storage: StorageDep,
     settings: SettingsDep,
+    visitor: VisitorDep,
     file: Annotated[UploadFile, File(description="PDF or image (PNG/JPEG/WEBP/GIF/TIFF/BMP)")],
     doc_type: Annotated[
         DocType | None, Form(description="Skip classification and use this type")
@@ -92,7 +124,18 @@ async def submit_document(
         str | None, Form(description="Receives signed job.* events for this job")
     ] = None,
     idempotency_key: Annotated[str | None, Header(max_length=255)] = None,
+    x_docai_client_ip: Annotated[str | None, Header(max_length=64)] = None,
+    x_docai_sample: Annotated[str | None, Header(max_length=64)] = None,
 ) -> JobOut:
+    demo = api_key.kind == "demo"
+    if demo:
+        if not visitor:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "X-DocAI-Visitor is required")
+        if webhook_url:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "webhooks are not available here")
+    is_sample = demo and bool(x_docai_sample)
+    await maybe_purge(request.app.state.sessionmaker, storage, settings.retention_hours)
+
     data = await _read_limited(file, settings.max_upload_mb * 2**20)
     if sniff_media_type(data) is None:
         raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "unsupported file type")
@@ -119,6 +162,31 @@ async def submit_document(
         if existing is not None:
             return _replay(existing, request_hash, response)
 
+    cached = None
+    if is_sample and settings.dedupe_samples:
+        cached = await _cached_sample_result(session, sha, doc_type)
+    ip_hash = hash_ip(x_docai_client_ip, api_key.key_hash) if x_docai_client_ip else None
+    if cached is None:
+        try:
+            await check_budget(
+                session, settings.daily_budget_usd, settings.budget_in_flight_estimate_usd
+            )
+            if demo:
+                await check_quotas(
+                    session,
+                    visitor_id=visitor,
+                    ip_hash=ip_hash,
+                    per_visitor=settings.demo_docs_per_visitor_per_day,
+                    per_ip=settings.demo_docs_per_ip_per_day,
+                )
+        except BudgetExhausted as exc:
+            retry = int((start_of_day() + timedelta(days=1) - datetime.now(UTC)).total_seconds())
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE, str(exc), headers={"Retry-After": str(retry)}
+            ) from exc
+        except QuotaExceeded as exc:
+            raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, str(exc)) from exc
+
     doc_id = uuid.uuid4()
     storage_key = f"{api_key.id}/{doc_id}/original"
     await storage.put(storage_key, data, media_type)
@@ -131,6 +199,8 @@ async def submit_document(
         sha256=sha,
         storage_key=storage_key,
         page_count=pages,
+        # Only the first, paid run of a sample is kept as the cache source.
+        is_sample=is_sample and cached is None,
     )
     job = Job(
         api_key_id=api_key.id,
@@ -140,8 +210,19 @@ async def submit_document(
         request_hash=request_hash,
         webhook_url=webhook_url,
         max_attempts=settings.job_max_attempts,
+        visitor_id=visitor if demo else None,
+        client_ip_hash=ip_hash,
         reviews=[],
     )
+    if cached is not None:  # copy the finished result: no LLM call, no cost
+        job.status = cached.status
+        job.doc_type = cached.doc_type
+        job.result = {**(cached.result or {}), "cached_from": str(cached.id)}
+        job.validation = cached.validation
+        job.confidence = cached.confidence
+        job.llm_usage = {**(cached.llm_usage or {}), "cost_usd": 0.0, "cached": True}
+        job.cached_from = cached.id
+        job.completed_at = datetime.now(UTC) if cached.status == JobStatus.completed else None
     session.add_all([document, job])
     try:
         await session.commit()
@@ -155,6 +236,26 @@ async def submit_document(
         return _replay(existing, request_hash, response)
     await session.refresh(job)
     return JobOut.from_job(job)
+
+
+async def _cached_sample_result(
+    session: SessionDep, sha: str, doc_type: DocType | None
+) -> Job | None:
+    """A finished result for the same synthetic sample (same bytes, same type hint)."""
+    q = (
+        select(Job)
+        .join(Document, Document.id == Job.document_id)
+        .where(
+            Document.is_sample.is_(True),
+            Document.sha256 == sha,
+            Job.status.in_([JobStatus.completed, JobStatus.needs_review]),
+            Job.cached_from.is_(None),
+        )
+        .order_by(Job.created_at)
+        .limit(1)
+    )
+    q = q.where(Job.doc_type_hint == doc_type.value if doc_type else Job.doc_type_hint.is_(None))
+    return (await session.execute(q)).scalar_one_or_none()
 
 
 async def _find_idempotent(session: SessionDep, api_key_id: uuid.UUID, key: str) -> Job | None:
@@ -176,8 +277,38 @@ def _replay(job: Job, request_hash: str, response: Response) -> JobOut:
 
 
 @router.get("/jobs/{job_id}", response_model=JobOut, summary="Get a job (poll for status)")
-async def get_job(job_id: uuid.UUID, api_key: ApiKeyDep, session: SessionDep) -> JobOut:
-    return JobOut.from_job(await _get_job(session, api_key.id, job_id))
+async def get_job(
+    job_id: uuid.UUID, api_key: ApiKeyDep, session: SessionDep, visitor: VisitorDep
+) -> JobOut:
+    job = await _get_job(
+        session, api_key.id, job_id, visitor_id=visitor, demo=api_key.kind == "demo"
+    )
+    return JobOut.from_job(job)
+
+
+@router.delete(
+    "/jobs/{job_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a job, its document, reviews, webhook deliveries and stored file",
+)
+async def delete_job(
+    job_id: uuid.UUID,
+    api_key: ApiKeyDep,
+    session: SessionDep,
+    storage: StorageDep,
+    visitor: VisitorDep,
+) -> Response:
+    job = await _get_job(
+        session, api_key.id, job_id, visitor_id=visitor, demo=api_key.kind == "demo"
+    )
+    key, document_id = job.document.storage_key, job.document_id
+    await session.execute(delete(Document).where(Document.id == document_id))  # cascades
+    await session.commit()
+    try:
+        await storage.delete(key)
+    except Exception:
+        log.exception("storage.delete_failed", storage_key=key)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 def _encode_cursor(job: Job) -> str:
@@ -197,7 +328,7 @@ def _decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
 
 @router.get("/jobs", response_model=JobList, summary="List jobs, newest first")
 async def list_jobs(
-    api_key: ApiKeyDep,
+    api_key: StandardKeyDep,
     session: SessionDep,
     status_: Annotated[JobStatus | None, Query(alias="status")] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
@@ -229,9 +360,15 @@ async def list_jobs(
     responses={200: {"content": {"application/pdf": {}, "image/*": {}}}},
 )
 async def get_job_document(
-    job_id: uuid.UUID, api_key: ApiKeyDep, session: SessionDep, storage: StorageDep
+    job_id: uuid.UUID,
+    api_key: ApiKeyDep,
+    session: SessionDep,
+    storage: StorageDep,
+    visitor: VisitorDep,
 ) -> Response:
-    job = await _get_job(session, api_key.id, job_id)
+    job = await _get_job(
+        session, api_key.id, job_id, visitor_id=visitor, demo=api_key.kind == "demo"
+    )
     try:
         data = await storage.get(job.document.storage_key)
     except ObjectNotFound as exc:
@@ -250,7 +387,7 @@ review_router = APIRouter(prefix="/v1/review", tags=["review"])
 
 @review_router.get("", response_model=JobList, summary="Jobs waiting for human review")
 async def review_queue(
-    api_key: ApiKeyDep,
+    api_key: StandardKeyDep,
     session: SessionDep,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     cursor: str | None = None,
@@ -292,7 +429,7 @@ def _decode_review_cursor(cursor: str) -> tuple[float, datetime, uuid.UUID]:
 async def submit_review(
     job_id: uuid.UUID,
     body: ReviewIn,
-    api_key: ApiKeyDep,
+    api_key: StandardKeyDep,
     session: SessionDep,
     settings: SettingsDep,
 ) -> JobOut:

@@ -14,27 +14,36 @@ from docai.core.security import generate_key, key_from_plaintext, new_webhook_se
 from docai.db.models import ApiKey
 
 
-async def ensure_key(session: AsyncSession, plaintext: str, name: str) -> ApiKey:
-    """Idempotently register a known key (used for the dev/demo bootstrap key)."""
+async def ensure_key(
+    session: AsyncSession,
+    plaintext: str,
+    name: str,
+    kind: str = "standard",
+    rate_limit_per_minute: int | None = None,
+) -> ApiKey:
+    """Idempotently register a known key (dev bootstrap key, or the playground's demo key)."""
     k = key_from_plaintext(plaintext)
     existing = (
         await session.execute(select(ApiKey).where(ApiKey.key_hash == k.hash))
     ).scalar_one_or_none()
     if existing:
+        if existing.kind != kind:  # never silently widen or narrow a key's permissions
+            raise ValueError(f"key {k.prefix} already exists with kind={existing.kind}")
         return existing
     key = ApiKey(
         name=name,
         key_prefix=k.prefix,
         key_hash=k.hash,
+        kind=kind,
         webhook_secret=new_webhook_secret(),
-        rate_limit_per_minute=get_settings().default_rate_limit_per_minute,
+        rate_limit_per_minute=rate_limit_per_minute or get_settings().default_rate_limit_per_minute,
     )
     session.add(key)
     await session.commit()
     return key
 
 
-async def _create_key(name: str, rate_limit: int | None) -> None:
+async def _create_key(name: str, rate_limit: int | None, kind: str = "standard") -> None:
     from docai.db.session import make_engine, make_sessionmaker
 
     settings = get_settings()
@@ -46,6 +55,7 @@ async def _create_key(name: str, rate_limit: int | None) -> None:
                 name=name,
                 key_prefix=k.prefix,
                 key_hash=k.hash,
+                kind=kind,
                 webhook_secret=new_webhook_secret(),
                 rate_limit_per_minute=rate_limit or settings.default_rate_limit_per_minute,
             )
@@ -85,10 +95,11 @@ def main(argv: list[str] | None = None) -> None:
     ck = sub.add_parser("create-key", help="create an API key")
     ck.add_argument("--name", required=True)
     ck.add_argument("--rate-limit", type=int, default=None, help="requests per minute")
+    ck.add_argument("--kind", choices=["standard", "demo"], default="standard")
     sub.add_parser("worker", help="run the background worker")
     args = parser.parse_args(argv)
     if args.cmd == "create-key":
-        asyncio.run(_create_key(args.name, args.rate_limit))
+        asyncio.run(_create_key(args.name, args.rate_limit, args.kind))
     elif args.cmd == "worker":
         asyncio.run(_run_worker())
 

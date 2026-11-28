@@ -11,7 +11,7 @@ requires-python = ">=3.12"
 license = { text = "MIT" }
 dependencies = [
   "fastapi>=0.165.0",
-  "uvicorn[standard]>=0.54.0",
+  "uvicorn[standard]>=0.55.0",
   "pydantic>=2.14.4",
   "pydantic-settings>=2.16.3",
   "sqlalchemy[asyncio]>=2.1.9",
@@ -26,8 +26,9 @@ dependencies = [
   "opentelemetry-sdk>=1.45.2",
   "opentelemetry-exporter-otlp-proto-http>=1.45.2",
   "opentelemetry-instrumentation-fastapi>=0.66b2",
-  "boto3>=1.44.12",
+  "boto3>=1.44.13",
   "python-multipart>=0.0.34",
+  "vercel-blob>=0.6.2",
 ]
 
 [project.optional-dependencies]
@@ -43,6 +44,10 @@ dev = [
 
 [project.scripts]
 docai = "docai.cli:main"
+
+[tool.vercel]
+# The Vercel Python runtime loads this ASGI app (see docs/deploy.md).
+entrypoint = "index:app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/docai"]
@@ -73,5 +78,5 @@ plugins = ["pydantic.mypy"]
 files = ["src/docai"]
 
 [[tool.mypy.overrides]]
-module = ["boto3.*", "botocore.*", "moto.*", "fpdf.*"]
+module = ["boto3.*", "botocore.*", "moto.*", "fpdf.*", "vercel.*"]
 ignore_missing_imports = true

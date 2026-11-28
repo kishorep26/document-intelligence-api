@@ -117,6 +117,7 @@ class Settings(BaseSettings):
 
     # Spend and abuse controls (all keys share the daily budget)
     daily_budget_usd: float | None = None
+    budget_in_flight_estimate_usd: float = 0.05  # reserved per queued/processing job
     demo_docs_per_visitor_per_day: int = 5
     demo_docs_per_ip_per_day: int = 15
     dedupe_samples: bool = True  # sample documents reuse a cached result (costs nothing)

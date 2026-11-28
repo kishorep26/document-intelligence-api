@@ -56,6 +56,48 @@ async def claim_next(session: AsyncSession, worker_id: str) -> Job | None:
     return job
 
 
+async def claim_job(
+    session: AsyncSession, job_id: uuid.UUID, worker_id: str, lock_timeout_s: float
+) -> Job | None:
+    """Claim one specific job for inline (serverless) processing.
+
+    Claimable: queued and due, or processing with an expired lease (its function instance
+    was killed, e.g. at the platform's duration limit). An expired lease on the last attempt
+    fails the job instead. Returns None when the job is not claimable right now (finished,
+    or another request holds a live lease). Commits.
+    """
+    now = datetime.now(UTC)
+    cutoff = now - timedelta(seconds=lock_timeout_s)
+    job = (
+        await session.execute(
+            select(Job)
+            .where(Job.id == job_id)
+            .where(
+                ((Job.status == JobStatus.queued) & (Job.run_after <= now))
+                | ((Job.status == JobStatus.processing) & (Job.locked_at < cutoff))
+            )
+            .with_for_update(skip_locked=True, of=Job)
+        )
+    ).scalar_one_or_none()
+    if job is None:
+        await session.rollback()
+        return None
+    if job.attempts >= job.max_attempts:
+        job.status = JobStatus.failed
+        job.error = f"lease lost on attempt {job.attempts}/{job.max_attempts}"
+        job.locked_at = job.locked_by = None
+        job.completed_at = now
+        delivery.enqueue(session, job, "job.failed")
+        await session.commit()
+        return None
+    job.status = JobStatus.processing
+    job.attempts += 1
+    job.locked_at = now
+    job.locked_by = worker_id
+    await session.commit()
+    return job
+
+
 def _owned(job_id: uuid.UUID, worker_id: str, attempt: int) -> Any:
     # `attempt` matters because one process runs several job slots under the same worker id:
     # if a lease expires and the *same* process reclaims the job, only the newer attempt may

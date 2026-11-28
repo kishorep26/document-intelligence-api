@@ -79,3 +79,24 @@ async def require_api_key(
 
 
 ApiKeyDep = Annotated[ApiKey, Depends(require_api_key)]
+
+
+async def require_standard_key(api_key: ApiKeyDep) -> ApiKey:
+    """Endpoints the public demo proxy must never reach (listing, review, tools, webhooks)."""
+    if api_key.kind != "standard":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "not available to demo keys")
+    return api_key
+
+
+StandardKeyDep = Annotated[ApiKey, Depends(require_standard_key)]
+
+
+def visitor_header(
+    x_docai_visitor: Annotated[
+        str | None, Header(max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    ] = None,
+) -> str | None:
+    return x_docai_visitor
+
+
+VisitorDep = Annotated[str | None, Depends(visitor_header)]

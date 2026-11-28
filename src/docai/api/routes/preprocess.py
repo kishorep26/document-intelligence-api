@@ -7,7 +7,7 @@ from typing import Annotated, Any, Literal
 import anyio
 from fastapi import APIRouter, File, Form, HTTPException, Response, UploadFile, status
 
-from docai.api.deps import ApiKeyDep, SettingsDep
+from docai.api.deps import SettingsDep, StandardKeyDep
 from docai.api.routes.documents import _read_limited
 from docai.pipeline import preprocess
 from docai.pipeline.preprocess import MIME, PreprocessError
@@ -32,7 +32,7 @@ def _bad(exc: PreprocessError) -> HTTPException:
 
 @router.post("/resize", response_class=Response, responses=IMAGE_RESPONSE, summary="Resize")
 async def resize(
-    _: ApiKeyDep,
+    _: StandardKeyDep,
     settings: SettingsDep,
     file: Annotated[UploadFile, File()],
     width: Annotated[int | None, Form(ge=1, le=10000)] = None,
@@ -62,7 +62,7 @@ async def resize(
 
 @router.post("/compress", response_class=Response, responses=IMAGE_RESPONSE, summary="Compress")
 async def compress(
-    _: ApiKeyDep,
+    _: StandardKeyDep,
     settings: SettingsDep,
     file: Annotated[UploadFile, File()],
     target_kb: Annotated[int, Form(ge=5, le=20480)],
@@ -92,7 +92,7 @@ async def compress(
 
 @router.post("/normalize", response_class=Response, responses=IMAGE_RESPONSE, summary="Normalize")
 async def normalize(
-    _: ApiKeyDep,
+    _: StandardKeyDep,
     settings: SettingsDep,
     file: Annotated[UploadFile, File()],
     max_side: Annotated[int, Form(ge=64, le=8000)] = 2000,

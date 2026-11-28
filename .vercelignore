@@ -1,0 +1,20 @@
+# Never upload local secrets or personal files with `vercel deploy`
+credentials.json
+*.json.key
+Vercel Document API.json
+.env
+.env.*
+!.env.example
+test images/
+legacy/
+# Local tooling and data
+.venv/
+venv/
+data/
+evals/results/
+**/__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+# The web app is a separate Vercel project (root directory: web/)
+web/

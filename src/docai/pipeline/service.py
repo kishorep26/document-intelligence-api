@@ -70,7 +70,11 @@ async def run_pipeline(
     t0 = time.perf_counter()
     with tracer.start_as_current_span("pipeline.extract") as span:
         span.set_attribute("docai.doc_type", doc_type.value)
-        e = await provider.extract(doc, doc_type)
+        try:
+            e = await provider.extract(doc, doc_type)
+        except Exception as exc:
+            exc.partial_usage = usage  # type: ignore[attr-defined]  # classify was paid for
+            raise
     usage = e.usage if usage is None else usage + e.usage
     lap("extract", t0)
 

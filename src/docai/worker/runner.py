@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from docai.core.config import Settings
 from docai.core.logging import get_logger
+from docai.core.spend import BudgetExhausted, check_budget
 from docai.db.models import Document, Job, JobStatus
 from docai.llm.base import LLMError, LLMProvider, TransientLLMError
 from docai.pipeline.preprocess import PreprocessError
@@ -45,6 +46,15 @@ async def process_job(
     worker that lost its lease can never overwrite the job or emit webhooks.
     """
     structlog.contextvars.bind_contextvars(job_id=str(job.id))
+    if settings.daily_budget_usd is not None:
+        try:
+            async with sessionmaker() as session:
+                await check_budget(
+                    session, settings.daily_budget_usd, settings.budget_in_flight_estimate_usd
+                )
+        except BudgetExhausted as exc:
+            await _fail(sessionmaker, job, worker_id, str(exc))
+            return
     pipeline = asyncio.create_task(_run(job, storage, provider, settings))
     lost = False
     while not pipeline.done():
@@ -76,6 +86,7 @@ async def process_job(
                 job,
                 worker_id,
                 None,
+                cost_usd=Job.cost_usd + _partial_cost(exc),
                 status=JobStatus.queued,
                 run_after=datetime.now(UTC) + retry_delay(job.attempts),
                 error=f"retrying: {exc}",
@@ -84,10 +95,16 @@ async def process_job(
             )
             log.warning("job.retry", attempt=job.attempts, error=str(exc))
             return
-        await _fail(sessionmaker, job, worker_id, f"gave up after {job.attempts} attempts: {exc}")
+        await _fail(
+            sessionmaker,
+            job,
+            worker_id,
+            f"gave up after {job.attempts} attempts: {exc}",
+            _partial_cost(exc),
+        )
         return
     except (LLMError, PreprocessError) as exc:
-        await _fail(sessionmaker, job, worker_id, str(exc))
+        await _fail(sessionmaker, job, worker_id, str(exc), _partial_cost(exc))
         return
     except Exception as exc:  # defensive: never leave a job stuck in "processing"
         log.exception("job.crash")
@@ -109,6 +126,7 @@ async def process_job(
         validation=[i.model_dump() for i in out.issues],
         confidence=out.confidence.score,
         llm_usage=out.usage.as_dict(),
+        cost_usd=Job.cost_usd + out.usage.cost_usd,
         error=None,
         locked_at=None,
         locked_by=None,
@@ -183,8 +201,19 @@ async def _write(
         return True
 
 
+def _partial_cost(exc: BaseException) -> float:
+    """LLM spend already incurred before the pipeline failed (e.g. classify ran, extract
+    failed). Recorded so the daily budget sees it."""
+    usage = getattr(exc, "partial_usage", None)
+    return float(usage.cost_usd) if usage is not None else 0.0
+
+
 async def _fail(
-    sessionmaker: async_sessionmaker[AsyncSession], job: Job, worker_id: str, message: str
+    sessionmaker: async_sessionmaker[AsyncSession],
+    job: Job,
+    worker_id: str,
+    message: str,
+    spent_usd: float = 0.0,
 ) -> None:
     if await _write(
         sessionmaker,
@@ -193,6 +222,7 @@ async def _fail(
         ("job.failed", JobStatus.failed, job.doc_type, job.confidence),
         status=JobStatus.failed,
         error=message,
+        cost_usd=Job.cost_usd + spent_usd,
         locked_at=None,
         locked_by=None,
         completed_at=datetime.now(UTC),

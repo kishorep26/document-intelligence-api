@@ -64,6 +64,9 @@ class ApiKey(Base):
     key_hash: Mapped[str] = mapped_column(String(64), unique=True)
     webhook_secret: Mapped[str] = mapped_column(String(64))
     rate_limit_per_minute: Mapped[int] = mapped_column(Integer, default=60)
+    # "standard" keys can use the whole API. "demo" keys (the public playground's server-side
+    # proxy) are restricted: per-visitor quotas, no listing/review/preprocess/webhooks.
+    kind: Mapped[str] = mapped_column(String(16), default="standard", server_default="standard")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -79,7 +82,11 @@ class Document(Base):
     sha256: Mapped[str] = mapped_column(String(64), index=True)
     storage_key: Mapped[str] = mapped_column(String(512))
     page_count: Mapped[int] = mapped_column(Integer, default=1)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # Synthetic sample documents are exempt from retention purges (they back the result cache).
+    is_sample: Mapped[bool] = mapped_column(default=False, server_default="false")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
 
 
 class Job(Base):
@@ -88,17 +95,27 @@ class Job(Base):
         UniqueConstraint("api_key_id", "idempotency_key", name="uq_jobs_idempotency"),
         Index("ix_jobs_queue", "status", "run_after"),
         Index("ix_jobs_listing", "api_key_id", "created_at", "id"),
+        Index("ix_jobs_created", "created_at"),
+        Index("ix_jobs_visitor", "visitor_id", "created_at"),
+        Index("ix_jobs_client_ip", "client_ip_hash", "created_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
     api_key_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("api_keys.id"))
-    document_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("documents.id"))
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), index=True
+    )
     status: Mapped[JobStatus] = mapped_column(
         Enum(JobStatus, name="job_status"), default=JobStatus.queued
     )
     doc_type_hint: Mapped[str | None] = mapped_column(String(32))
     doc_type: Mapped[str | None] = mapped_column(String(32))
     idempotency_key: Mapped[str | None] = mapped_column(String(255))
+    # Demo accounting: which visitor / client IP (hashed) submitted it, and what it cost.
+    visitor_id: Mapped[str | None] = mapped_column(String(64))
+    client_ip_hash: Mapped[str | None] = mapped_column(String(64))
+    cost_usd: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    cached_from: Mapped[uuid.UUID | None] = mapped_column()
     request_hash: Mapped[str | None] = mapped_column(String(64))
     webhook_url: Mapped[str | None] = mapped_column(String(2048))
 
@@ -130,7 +147,7 @@ class Review(Base):
     __tablename__ = "reviews"
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
-    job_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("jobs.id"), index=True)
+    job_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), index=True)
     decision: Mapped[ReviewDecision] = mapped_column(Enum(ReviewDecision, name="review_decision"))
     reviewer: Mapped[str] = mapped_column(String(100))
     original_data: Mapped[dict[str, Any] | None] = mapped_column(JSONType)
@@ -146,7 +163,7 @@ class WebhookDelivery(Base):
     __table_args__ = (Index("ix_webhook_due", "status", "next_attempt_at"),)
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=_uuid)
-    job_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("jobs.id"), index=True)
+    job_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), index=True)
     api_key_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("api_keys.id"))
     url: Mapped[str] = mapped_column(String(2048))
     event: Mapped[str] = mapped_column(String(64))

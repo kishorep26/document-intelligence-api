@@ -12,7 +12,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from docai import __version__
-from docai.api.routes import documents, health, preprocess, schemas, webhooks
+from docai.api.routes import documents, health, preprocess, processing, schemas, webhooks
 from docai.core.config import Settings, get_settings
 from docai.core.limits import BodySizeLimitMiddleware
 from docai.core.logging import configure_logging, get_logger
@@ -48,18 +48,36 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        engine = make_engine(settings.database_url)
+        engine = make_engine(settings.database_url, null_pool=settings.db_null_pool)
         app.state.settings = settings
         app.state.engine = engine
         app.state.sessionmaker = make_sessionmaker(engine)
         app.state.storage = storage or build_storage(settings)
-        app.state.provider = provider or build_provider(settings)
-        if settings.bootstrap_api_key:
+        # Only a process that runs the pipeline needs the LLM client (and its key). In worker
+        # mode the API never calls the model, so the key can live on the worker alone.
+        inline = settings.processing_mode == "inline"
+        app.state.provider = provider or (build_provider(settings) if inline else None)
+        if settings.bootstrap_api_key or settings.demo_api_key:
             from docai.cli import ensure_key
 
             async with app.state.sessionmaker() as session:
-                await ensure_key(session, settings.bootstrap_api_key, "bootstrap")
-        log.info("api.start", version=__version__, provider=settings.llm_provider)
+                if settings.bootstrap_api_key:
+                    await ensure_key(session, settings.bootstrap_api_key, "bootstrap")
+                if settings.demo_api_key:
+                    await ensure_key(
+                        session,
+                        settings.demo_api_key,
+                        "web-demo",
+                        kind="demo",
+                        # all visitors share this key; per-visitor quotas apply instead
+                        rate_limit_per_minute=max(600, settings.default_rate_limit_per_minute),
+                    )
+        log.info(
+            "api.start",
+            version=__version__,
+            processing_mode=settings.processing_mode,
+            provider=settings.llm_provider if inline else None,
+        )
         yield
         await engine.dispose()
 
@@ -74,7 +92,7 @@ def create_app(
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
-        allow_methods=["GET", "POST"],
+        allow_methods=["GET", "POST", "DELETE"],
         allow_headers=["Authorization", "X-API-Key", "Idempotency-Key", "Content-Type"],
         expose_headers=[
             "X-RateLimit-Limit",
@@ -112,5 +130,6 @@ def create_app(
     app.include_router(preprocess.router)
     app.include_router(schemas.router)
     app.include_router(webhooks.router)
+    app.include_router(processing.router)
     instrument_app(app, settings.otel_enabled)
     return app
