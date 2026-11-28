@@ -23,10 +23,12 @@ from typing import Any
 from docai.core.config import Settings
 from docai.llm import build_provider
 from docai.llm.base import LLMError
+from docai.pipeline.preprocess import PreprocessError
 from docai.pipeline.service import run_pipeline
 from evals.scoring import score_fields
 
 HERE = Path(__file__).parent
+PLANTED_RULE = {"inconsistent_total": "totals_add_up", "bad_checksum": "aadhaar_checksum"}
 
 
 def _pct(xs: list[float], q: float) -> float:
@@ -49,8 +51,20 @@ async def evaluate(provider_name: str, concurrency: int, limit: int | None) -> d
             t0 = time.perf_counter()
             try:
                 out = await run_pipeline(provider, data, row["file"], review_threshold=0.8)
-            except LLMError as exc:
-                return {"id": row["id"], "error": str(exc)}
+            except (LLMError, PreprocessError) as exc:
+                # Errors count as failures (0 accuracy, wrong type), not as missing data.
+                return {
+                    "id": row["id"],
+                    "file": row["file"],
+                    "format": row["file"].rsplit(".", 1)[1],
+                    "doc_type": row["doc_type"],
+                    "tags": row["tags"],
+                    "pred_doc_type": None,
+                    "field_accuracy": 0.0,
+                    "needs_review": False,
+                    "issues": [],
+                    "error": str(exc),
+                }
             wall = (time.perf_counter() - t0) * 1000
         pred_type = out.doc_type.value
         fields = (
@@ -78,12 +92,16 @@ async def evaluate(provider_name: str, concurrency: int, limit: int | None) -> d
     ok = [r for r in rows if "error" not in r]
     by_type: dict[str, list[float]] = defaultdict(list)
     by_fmt: dict[str, list[float]] = defaultdict(list)
-    for r in ok:
+    for r in rows:
         by_type[r["doc_type"]].append(r["field_accuracy"])
         by_fmt[r["format"]].append(r["field_accuracy"])
-    costs = [r["usage"]["cost_usd"] for r in ok if r["usage"]["cost_usd"] is not None]
+    costs = [r["usage"]["cost_usd"] for r in ok]
+    cost_known = bool(costs) and all(c is not None for c in costs)
     lat = [r["latency_ms"] for r in ok]
-    tagged = [r for r in ok if r["tags"]]
+    tagged = [r for r in rows if r["tags"]]
+    caught = sum(
+        r["needs_review"] and all(PLANTED_RULE[t] in r["issues"] for t in r["tags"]) for r in tagged
+    )
     summary = {
         "provider": provider_name,
         "model": getattr(provider, "model", provider_name),
@@ -91,20 +109,24 @@ async def evaluate(provider_name: str, concurrency: int, limit: int | None) -> d
         "documents": len(rows),
         "errors": len(rows) - len(ok),
         "classification_accuracy": round(
-            sum(r["pred_doc_type"] == r["doc_type"] for r in ok) / max(1, len(ok)), 3
+            sum(r["pred_doc_type"] == r["doc_type"] for r in rows) / max(1, len(rows)), 3
         ),
-        "field_accuracy": round(statistics.mean(r["field_accuracy"] for r in ok), 3) if ok else 0,
+        "field_accuracy": (
+            round(statistics.mean(r["field_accuracy"] for r in rows), 3) if rows else 0
+        ),
         "field_accuracy_by_type": {k: round(statistics.mean(v), 3) for k, v in by_type.items()},
         "field_accuracy_by_format": {k: round(statistics.mean(v), 3) for k, v in by_fmt.items()},
         "routed_to_review": sum(r["needs_review"] for r in ok),
-        "planted_errors_caught": f"{sum(r['needs_review'] for r in tagged)}/{len(tagged)}",
+        # Caught = routed to review *and* the specific planted rule fired.
+        "planted_errors_caught": f"{caught}/{len(tagged)}",
         "latency_ms_p50": round(_pct(lat, 0.5), 1),
         "latency_ms_p95": round(_pct(lat, 0.95), 1),
         "input_tokens": sum(r["usage"]["input_tokens"] for r in ok),
         "output_tokens": sum(r["usage"]["output_tokens"] for r in ok),
         "cache_read_input_tokens": sum(r["usage"]["cache_read_input_tokens"] for r in ok),
-        "cost_usd_total": round(sum(costs), 4) if costs else None,
-        "cost_usd_per_doc": round(sum(costs) / len(costs), 5) if costs else None,
+        # None when any document's cost is unknown (e.g. answered by an unpriced fallback).
+        "cost_usd_total": round(sum(costs), 4) if cost_known else None,
+        "cost_usd_per_doc": round(sum(costs) / len(costs), 5) if cost_known else None,
     }
     return {"summary": summary, "rows": rows}
 
