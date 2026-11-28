@@ -356,3 +356,32 @@ async def test_review_input_validation_and_consistency(
     ).json()
     assert ok["status"] == "completed"
     assert ok["confidence"] == ok["result"]["confidence"]["score"] == 1.0
+
+
+async def test_naive_cursor_is_a_400(app_client: httpx.AsyncClient, api_key: ApiKey) -> None:
+    import base64
+    import uuid
+
+    naive = base64.urlsafe_b64encode(f"2026-01-01T00:00:00|{uuid.uuid4()}".encode()).decode()
+    r = await app_client.get("/v1/jobs", params={"cursor": naive})
+    assert r.status_code == 400  # was a 500
+    assert (await app_client.get("/v1/review", params={"cursor": "%%%"})).status_code == 400
+
+
+async def test_review_queue_pagination(
+    app_client: httpx.AsyncClient, api_key: ApiKey, worker: Worker
+) -> None:
+    for i in range(5):
+        await submit(app_client, tiny_pdf(i), f"{i}.pdf")  # no keywords: low-confidence forms
+    while await worker.run_once():
+        pass
+    seen: list[str] = []
+    cursor = None
+    for _ in range(4):
+        params: dict[str, Any] = {"limit": 2, **({"cursor": cursor} if cursor else {})}
+        page = (await app_client.get("/v1/review", params=params)).json()
+        seen += [j["id"] for j in page["items"]]
+        cursor = page["next_cursor"]
+        if not cursor:
+            break
+    assert len(seen) == len(set(seen)) == 5

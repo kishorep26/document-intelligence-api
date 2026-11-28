@@ -21,7 +21,7 @@ from fastapi import (
     status,
 )
 from pydantic import ValidationError
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
 
 from docai.api.deps import ApiKeyDep, SessionDep, SettingsDep, StorageDep
@@ -181,7 +181,10 @@ def _encode_cursor(job: Job) -> str:
 def _decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
     try:
         ts, jid = base64.urlsafe_b64decode(cursor.encode()).decode().split("|")
-        return datetime.fromisoformat(ts), uuid.UUID(jid)
+        when = datetime.fromisoformat(ts)
+        if when.tzinfo is None:  # comparing naive with aware timestamps would raise (500)
+            raise ValueError("cursor timestamp must include a timezone")
+        return when, uuid.UUID(jid)
     except (ValueError, UnicodeDecodeError) as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid cursor") from exc
 
@@ -241,17 +244,42 @@ review_router = APIRouter(prefix="/v1/review", tags=["review"])
 
 @review_router.get("", response_model=JobList, summary="Jobs waiting for human review")
 async def review_queue(
-    api_key: ApiKeyDep, session: SessionDep, limit: Annotated[int, Query(ge=1, le=100)] = 50
+    api_key: ApiKeyDep,
+    session: SessionDep,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    cursor: str | None = None,
 ) -> JobList:
-    jobs = (
-        await session.execute(
-            select(Job)
-            .where(Job.api_key_id == api_key.id, Job.status == JobStatus.needs_review)
-            .order_by(Job.confidence.asc().nulls_first(), Job.created_at)
-            .limit(limit)
-        )
-    ).scalars()
-    return JobList(items=[JobOut.from_job(j) for j in jobs], next_cursor=None)
+    """Lowest confidence first (unscored first), then oldest. Keyset-paginated."""
+    conf = func.coalesce(Job.confidence, -1.0)
+    q = select(Job).where(Job.api_key_id == api_key.id, Job.status == JobStatus.needs_review)
+    if cursor:
+        c, ts, jid = _decode_review_cursor(cursor)
+        q = q.where(tuple_(conf, Job.created_at, Job.id) > tuple_(c, ts, jid))
+    rows = list(
+        (await session.execute(q.order_by(conf, Job.created_at, Job.id).limit(limit + 1)))
+        .scalars()
+        .all()
+    )
+    more = len(rows) > limit
+    rows = rows[:limit]
+    next_cursor = None
+    if more and rows:
+        last = rows[-1]
+        raw = f"{last.confidence if last.confidence is not None else -1.0}|"
+        raw += f"{last.created_at.isoformat()}|{last.id}"
+        next_cursor = base64.urlsafe_b64encode(raw.encode()).decode()
+    return JobList(items=[JobOut.from_job(j) for j in rows], next_cursor=next_cursor)
+
+
+def _decode_review_cursor(cursor: str) -> tuple[float, datetime, uuid.UUID]:
+    try:
+        c, ts, jid = base64.urlsafe_b64decode(cursor.encode()).decode().split("|")
+        when = datetime.fromisoformat(ts)
+        if when.tzinfo is None:
+            raise ValueError("cursor timestamp must include a timezone")
+        return float(c), when, uuid.UUID(jid)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid cursor") from exc
 
 
 @review_router.post("/{job_id}", response_model=JobOut, summary="Approve, correct or reject")
